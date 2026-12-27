@@ -16,7 +16,7 @@ try {
     $temp=Join-Path "$root/out" ([IO.Path]::GetRandomFileName())
     try {
         [IO.File]::WriteAllBytes($temp,[byte[]]($data+$sig))
-        python "$PSScriptRoot/verify_update.py" $version "$root/out/BLACK.zip" $temp --exe $exe
+        python "$PSScriptRoot/verify_update.py" $version "$root/out/BLACK.zip" $temp --exe $exe --embed
         if($LASTEXITCODE -ne 0){throw 'Release audit failed. Existing manifest unchanged.'}
         [IO.File]::Move($temp,"$root/out/update.bin",$true)
     } finally {

@@ -14,7 +14,7 @@
 
 namespace updates {
 namespace {
-constexpr unsigned version = 5;
+constexpr unsigned version = 6;
 using Bytes = std::vector<unsigned char>;
 using Handle = std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
 namespace fs = std::filesystem;
@@ -22,32 +22,36 @@ enum State { Idle, Checking, Current, Available, Installing, Installed, Failed, 
 struct Result {
     State state = Failed;
     std::array<unsigned char,32> digest{};
+    unsigned exeSize=0;
 };
 
-Bytes fetch(const wchar_t* asset, size_t limit) {
+// Signed release ZIPs start with two stored entries without extra fields.
+// Read only their prefix, even if a redirect or proxy ignores Range.
+constexpr size_t manifestOffset=30+10, exeHeader=manifestOffset+100, exeOffset=exeHeader+30+9;
+Bytes fetch(size_t limit) {
     Handle session(WinHttpOpen(L"BLACK-Updater/1",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0),WinHttpCloseHandle);
     if(!session || !WinHttpSetTimeouts(session.get(),5000,8000,8000,15000)) return {};
     Handle host(WinHttpConnect(session.get(),L"github.com",443,0),WinHttpCloseHandle);
     if(!host) return {};
-    std::wstring path=L"/Nobbie248/BLACK-XBERecomp-Online/releases/latest/download/";
-    path+=asset;
+    std::wstring path=L"/Nobbie248/BLACK-XBERecomp-Online/releases/latest/download/BLACK.zip";
+    auto range=L"Range: bytes=0-"+std::to_wstring(limit-1)+L"\r\n";
     Handle request(WinHttpOpenRequest(host.get(),L"GET",path.c_str(),nullptr,nullptr,nullptr,
         WINHTTP_FLAG_SECURE|WINHTTP_FLAG_REFRESH),WinHttpCloseHandle);
-    if(!request || !WinHttpSendRequest(request.get(),nullptr,0,nullptr,0,0,0) ||
+    if(!request || !WinHttpSendRequest(request.get(),range.c_str(),DWORD(range.size()),nullptr,0,0,0) ||
        !WinHttpReceiveResponse(request.get(),nullptr)) return {};
     DWORD status=0,size=sizeof(status);
     if(!WinHttpQueryHeaders(request.get(),WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
-        nullptr,&status,&size,nullptr) || status!=200) return {};
+        nullptr,&status,&size,nullptr) || (status!=200 && status!=206)) return {};
     Bytes data;
     unsigned char block[32768];
     DWORD count;
-    while(WinHttpReadData(request.get(),block,sizeof(block),&count)) {
-        if(!count) return data;
-        if(data.size()+count>limit) break;
+    while(data.size()<limit) {
+        auto left=limit-data.size();
+        if(!WinHttpReadData(request.get(),block,DWORD(left<sizeof(block)?left:sizeof(block)),&count) || !count)return {};
         data.insert(data.end(),block,block+count);
     }
-    return {};
+    return data;
 }
 
 // Signed little-endian release number and EXE SHA-256, then raw P-256 signature.
@@ -72,11 +76,35 @@ Result verify(Bytes data) {
     return result;
 }
 
-Result install(Result release) {
-    auto data=fetch(L"BLACK.exe",64*1024*1024);
+Result inspect(const Bytes& zip) {
+    if(zip.size()<exeOffset)return {};
+    auto word=[&](size_t pos){unsigned n;std::memcpy(&n,zip.data()+pos,4);return n;};
+    auto stored=[&](size_t pos,const char* name,unsigned length){
+        return word(pos)==0x04034b50 && word(pos+6)==0 && word(pos+18)==length &&
+               word(pos+22)==length && word(pos+26)==std::strlen(name) &&
+               !std::memcmp(zip.data()+pos+30,name,std::strlen(name));
+    };
+    unsigned size=word(exeHeader+18);
+    if(!size || size>64*1024*1024 || !stored(0,"update.bin",100) ||
+       !stored(exeHeader,"BLACK.exe",size))return {};
+    auto release=verify(Bytes(zip.begin()+manifestOffset,zip.begin()+exeHeader));
+    release.exeSize=size;
+    return release;
+}
+
+bool unpack(const Bytes& zip,const Result& release,Bytes& data) {
+    auto current=inspect(zip);
+    if(current.state!=Available || current.digest!=release.digest ||
+       current.exeSize!=release.exeSize || zip.size()!=exeOffset+current.exeSize)return false;
+    data.assign(zip.begin()+exeOffset,zip.end());
     std::array<unsigned char,32> hash{};
-    if(data.empty() || BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,data.data(),
-        ULONG(data.size()),hash.data(),32) || hash!=release.digest) return {};
+    return !BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,data.data(),
+        ULONG(data.size()),hash.data(),32) && hash==release.digest;
+}
+
+Result install(Result release) {
+    Bytes data;
+    if(!unpack(fetch(exeOffset+release.exeSize),release,data))return {};
     wchar_t path[32768];
     auto length=GetModuleFileNameW(nullptr,path,32768);
     if(!length || length>=32768) return {};
@@ -117,7 +145,7 @@ const char* label(bool confirm) {
             bool update=result.state==Available;
             try {
                 job=std::async(std::launch::async,[update,release=result]{
-                    return update?install(release):verify(fetch(L"update.bin",100));
+                    return update?install(release):inspect(fetch(exeOffset));
                 });
                 result.state=update?Installing:Checking;
             } catch(...) {result={};until=GetTickCount64()+6000;}

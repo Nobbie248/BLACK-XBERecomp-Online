@@ -1,9 +1,10 @@
-"""Read-only BLACK release audit. Never extract or execute the supplied files."""
+"""Audit BLACK releases without executing them. Only --embed rewrites the ZIP."""
 import argparse
 import hashlib
 import io
 from pathlib import Path
 import struct
+import tempfile
 import zipfile
 
 from cryptography.hazmat.primitives import hashes
@@ -32,6 +33,15 @@ def verify(archive, manifest, version, exe=None):
         raise ValueError("Standalone BLACK.exe differs from signed update")
     with zipfile.ZipFile(io.BytesIO(archive)) as z:
         names = z.namelist()
+        if 'update.bin' in names:
+            if names[:2] != ['update.bin', 'BLACK.exe'] or z.read('update.bin') != manifest:
+                raise ValueError("Invalid embedded manifest")
+            for name, offset in [('update.bin', 0), ('BLACK.exe', 140)]:
+                item = z.getinfo(name)
+                if item.header_offset != offset or item.compress_type or item.flag_bits or item.extra:
+                    raise ValueError("Unsupported update prefix")
+            if archive[40:140] != manifest or archive[179:179+z.getinfo('BLACK.exe').file_size] != z.read('BLACK.exe'):
+                raise ValueError("Invalid update offsets")
         if len(set(n.casefold() for n in names)) != len(names):
             raise ValueError("Duplicate archive path")
         if sum(f.file_size for f in z.infolist()) > 1024**3:
@@ -57,11 +67,42 @@ def verify(archive, manifest, version, exe=None):
     print('Verified signed EXE digest and internal ZIP checksums. Malware status unknown.')
 
 
+def embed(path, manifest, version, exe):
+    # Validate the input before repacking, then audit the exact bytes to publish.
+    original = path.read_bytes()
+    verify(original, manifest, version, exe)
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        temp = Path(folder) / 'BLACK.zip'
+        with zipfile.ZipFile(io.BytesIO(original)) as src, zipfile.ZipFile(
+                temp, 'w', zipfile.ZIP_DEFLATED, compresslevel=3) as dst:
+            dst.writestr('update.bin', manifest, zipfile.ZIP_STORED)
+            dst.writestr('BLACK.exe', src.read('BLACK.exe'), zipfile.ZIP_STORED)
+            for name in src.namelist():
+                if name not in ('BLACK.exe', 'update.bin', 'SHA256SUMS.txt'):
+                    dst.writestr(name, src.read(name))
+            lines = src.read('SHA256SUMS.txt').decode().splitlines()
+            lines = [line for line in lines if not line.endswith('  update.bin')]
+            lines.append(hashlib.sha256(manifest).hexdigest() + '  update.bin')
+            dst.writestr('SHA256SUMS.txt', '\n'.join(lines) + '\n')
+        verify(temp.read_bytes(), manifest, version, exe)
+        temp.replace(path)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('version', type=int)
     parser.add_argument('zip', type=Path)
-    parser.add_argument('manifest', type=Path)
+    parser.add_argument('manifest', type=Path, nargs='?')
+    parser.add_argument('--embed', action='store_true')
     parser.add_argument('--exe', type=Path)
     args = parser.parse_args()
-    verify(args.zip.read_bytes(), args.manifest.read_bytes(), args.version, args.exe)
+    if args.embed:
+        if not args.manifest or not args.exe:
+            parser.error('--embed requires the manifest and --exe')
+        embed(args.zip, args.manifest.read_bytes(), args.version, args.exe)
+    else:
+        with zipfile.ZipFile(args.zip) as z:
+            if not args.manifest and z.getinfo('update.bin').file_size != 100:
+                raise ValueError("Invalid manifest length")
+            signed = args.manifest.read_bytes() if args.manifest else z.read('update.bin')
+        verify(args.zip.read_bytes(), signed, args.version, args.exe)

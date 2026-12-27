@@ -19,8 +19,10 @@ The HLSL compatibility changes are applied to a generated build-directory copy. 
 
 ## Co-op update audit
 
-Publish `BLACK.exe` and the matching signed `update.bin` together on [Nobbie248/BLACK-XBERecomp-Online Releases](https://github.com/Nobbie248/BLACK-XBERecomp-Online/releases). The game checks the latest stable release. Keep the existing signing key so installed clients can verify updates.
+Publish only `BLACK.zip` on [Nobbie248/BLACK-XBERecomp-Online Releases](https://github.com/Nobbie248/BLACK-XBERecomp-Online/releases). The in-game updater reads the latest stable release. V3 and older builds require a one-time manual installation of a ZIP-aware build.
 
-Use Python 3.11+ with cryptography installed. Package the matching build as out/BLACK.zip before running tools/sign_update.ps1. The signing step now checks the package before replacing out/update.bin. Keep the original published manifest for each version.
+1. Increment the internal version in `src/common/updates.cpp` for each new release. Build and package the matching executable in `out/BLACK.zip`.
+2. Use Python 3.11+ with cryptography installed and run `tools/sign_update.ps1` under PowerShell 7 with the original signing key. The script audits the package, embeds the signed manifest and verifies the resulting ZIP. Keep `out/update.bin` locally.
+3. Run `python tools/verify_update.py 6 out/BLACK.zip --exe out/build/release/BLACK.exe` with the appropriate internal version. Publish the verified ZIP unchanged. Recompressing or reordering entries breaks range updates.
 
-For a read-only check of v2, run `python tools/verify_update.py 2 out/BLACK.zip out/update.bin --exe out/build/release/BLACK.exe`. The manifest authenticates BLACK.exe only. Compare the printed ZIP hash with the published asset digest as a separate check. These checks do not establish malware status or provide Windows Authenticode signing.
+The updater reads the first 179 bytes to check the signed version and requests the prefix through BLACK.exe on confirmation. Only BLACK.exe is authenticated and installed. If a release changes the compiler or runtime dependencies, direct users to install the full package manually. The internal checksums do not authenticate other files.
