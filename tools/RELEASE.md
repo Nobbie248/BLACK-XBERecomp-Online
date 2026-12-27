@@ -19,7 +19,7 @@ The HLSL compatibility changes are applied to a generated build-directory copy. 
 
 ## Co-op update audit
 
-Publish `BLACK.exe` and the matching signed `update.bin` together on [Nobbie248/BLACK-XBERecomp Releases](https://github.com/Nobbie248/BLACK-XBERecomp/releases). The game checks the latest stable release. Keep the existing signing key so installed clients can verify updates.
+Publish `BLACK.exe` and the matching signed `update.bin` together on [Nobbie248/BLACK-XBERecomp-Online Releases](https://github.com/Nobbie248/BLACK-XBERecomp-Online/releases). The game checks the latest stable release. Keep the existing signing key so installed clients can verify updates.
 
 Use Python 3.11+ with cryptography installed. Package the matching build as out/BLACK.zip before running tools/sign_update.ps1. The signing step now checks the package before replacing out/update.bin. Keep the original published manifest for each version.
 

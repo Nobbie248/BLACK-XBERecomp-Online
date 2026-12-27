@@ -14,7 +14,7 @@
 
 namespace updates {
 namespace {
-constexpr unsigned version = 4;
+constexpr unsigned version = 5;
 using Bytes = std::vector<unsigned char>;
 using Handle = std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
 namespace fs = std::filesystem;
@@ -30,7 +30,7 @@ Bytes fetch(const wchar_t* asset, size_t limit) {
     if(!session || !WinHttpSetTimeouts(session.get(),5000,8000,8000,15000)) return {};
     Handle host(WinHttpConnect(session.get(),L"github.com",443,0),WinHttpCloseHandle);
     if(!host) return {};
-    std::wstring path=L"/Nobbie248/BLACK-XBERecomp/releases/latest/download/";
+    std::wstring path=L"/Nobbie248/BLACK-XBERecomp-Online/releases/latest/download/";
     path+=asset;
     Handle request(WinHttpOpenRequest(host.get(),L"GET",path.c_str(),nullptr,nullptr,nullptr,
         WINHTTP_FLAG_SECURE|WINHTTP_FLAG_REFRESH),WinHttpCloseHandle);
