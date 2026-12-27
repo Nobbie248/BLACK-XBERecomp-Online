@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include "app/app.h"
+#include "game/coop.h"
 #include "audio/audio.h"
 #include "common/options.h"
 #include "core/log.h"
@@ -28,7 +29,7 @@ bool Unfocused() {
 }  // namespace
 
 void WaitWhileUnfocused() {
-    if (!Opt().pause_on_focus_loss || !Unfocused()) return;
+    if (coop::enabled() || !Opt().pause_on_focus_loss || !Unfocused()) return;
     LOGI("focus lost: paused");
     g_focus_paused = true;
     audio::SetPaused(true);

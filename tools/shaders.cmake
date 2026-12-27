@@ -1,0 +1,10 @@
+# Wine's HLSL compiler rejects MSVC infinity literals. Keep the SDK checkout pristine.
+set(shader_source "${SDK}/runtime/gpu/shaders.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shader_source}")
+file(READ "${shader_source}" shader_text)
+string(REPLACE "-1.#INF" "asfloat(0xFF800000u)" shader_text "${shader_text}")
+string(REPLACE "1.#INF" "asfloat(0x7F800000u)" shader_text "${shader_text}")
+set(shader_output "${CMAKE_CURRENT_BINARY_DIR}/black_shaders.cpp")
+file(CONFIGURE OUTPUT "${shader_output}" CONTENT "${shader_text}" @ONLY)
+list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/gpu/shaders[.]cpp$")
+list(APPEND XBE_RUNTIME_SOURCES "${shader_output}")

@@ -396,6 +396,11 @@ call = "ParticleFade"
 at = 0x160919
 call = "GroundCoverFull"
 
+# After the profile/Black Ops checks, before the first gun bank lookup.
+[[hook]]
+at = 0x1EE1FF
+call = "CoopWeaponBank"
+
 [[hook]]
 at = 0x1EE5EA
 call = "DrawListRoom"

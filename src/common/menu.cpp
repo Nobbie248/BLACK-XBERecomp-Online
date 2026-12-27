@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -26,6 +27,7 @@
 #include "audio/audio.h"
 #include "common/gyro.h"
 #include "common/menu.h"
+#include "game/coop.h"
 #include "common/monitor.h"
 #include "common/mouse_keyboard.h"
 #include "common/options.h"
@@ -39,6 +41,7 @@ namespace app {
 namespace {
 
 std::atomic<bool> g_open{false};
+std::atomic<bool> reconnectPanel{false},retryPressed{false},hidePressed{false},reopenPressed{false};
 
 // the cover art's brass on black
 constexpr ImVec4 kPanelBg{0.035f, 0.03f, 0.025f, 0.94f};
@@ -1007,7 +1010,15 @@ void rows::Defaults(int page) { RestoreDefaults(page); }
 
 bool rows::Enabled(const Row& row) { return row.kind != Kind::Value || !Greyed(row.id); }
 
-bool MenuOpen() { return g_open.load(std::memory_order_relaxed); }
+bool MenuOpen() { return g_open.load(std::memory_order_relaxed) || reconnectPanel.load(); }
+
+bool ReconnectInput(bool confirm,bool dismiss,bool reopen) {
+    if(reopen) reopenPressed=true;
+    if(!reconnectPanel.load()) return false;
+    if(confirm) retryPressed=true;
+    if(dismiss) hidePressed=true;
+    return true;
+}
 
 bool Capturing() { return g_capture >= 0; }
 
@@ -1017,11 +1028,62 @@ void ToggleTextureReplacement() {
 }
 
 void ToggleMenu() {
+    if(ReconnectInput(false,true)) return;
     bool open = !MenuOpen();
     g_open.store(open, std::memory_order_relaxed);
     g_capture = -1;
     g_display_held = false;
     if (open) input::ReleaseCursor();
+}
+
+static std::mutex linkHudMutex;
+static LinkHud linkHud{};
+LinkHud ReconnectHud() {
+    std::lock_guard lock(linkHudMutex);
+    return linkHud;
+}
+
+// PC input only. The game's 2D renderer draws the notice with its HUD font.
+static LinkHud UpdateReconnect(const coop::Lobby& lobby) {
+    static bool hidden=false,offline=false;
+    static double restoredUntil=0,retryUntil=0;
+    double now=ImGui::GetTime();
+    if(!lobby.offlineSeconds) {
+        if(offline && lobby.connected && !lobby.hosting && coop::inMission())
+            restoredUntil=now+2.25;
+        offline=hidden=false;
+        reconnectPanel=false;
+        retryPressed=hidePressed=reopenPressed=false;
+        retryUntil=0;
+        if(!lobby.slot || lobby.hosting || !coop::inMission() || now>=restoredUntil || MenuOpen()) return {};
+        return {LinkNotice::Restored,unsigned(lobby.slot)};
+    }
+    offline=true;
+    if(g_open.load()) return {};
+    if(hidden) {
+        if(reopenPressed.exchange(false) || ImGui::IsKeyPressed(ImGuiKey_Enter,false)) hidden=false;
+        else return {LinkNotice::Hidden};
+    }
+    if(!reconnectPanel.exchange(true)) input::ReleaseCursor();
+    auto vp=ImGui::GetMainViewport();
+    auto mouse=ImGui::GetMousePos();
+    float scale=480.f/std::max(1.f,vp->Size.y);
+    float x=(mouse.x-vp->GetCenter().x)*scale;
+    float y=(mouse.y-vp->Pos.y)*scale;
+    int hover=y>=278 && y<=312 && std::abs(x)<200 ? (x<30?1:2) : 0;
+    bool click=ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    if(retryPressed.exchange(false) || (click && hover==1) || ImGui::IsKeyPressed(ImGuiKey_Enter,false)) {
+        coop::retryHost();
+        retryUntil=now+.75;
+    }
+    if(hidePressed.exchange(false) || (click && hover==2) || ImGui::IsKeyPressed(ImGuiKey_Escape,false)) {
+        hidden=true;
+        reopenPressed=false;
+        reconnectPanel=false;
+        return {LinkNotice::Hidden};
+    }
+    return {now<retryUntil?LinkNotice::Retry:LinkNotice::Lost,unsigned(lobby.slot),
+            lobby.room,lobby.offlineSeconds,lobby.probes,hover};
 }
 
 void DrawUi(double fps) {
@@ -1032,6 +1094,13 @@ void DrawUi(double fps) {
     io.KeyRepeatRate = 0.1f;  // held arrows step ten times a second, ImGui's twenty is too fast for settings
     // scale the font with the output height
     io.FontGlobalScale = std::max(1.0f, io.DisplaySize.y / 720.0f);
+    auto lobby = coop::enabled() ? coop::poll() : coop::Lobby{};
+    auto notice=UpdateReconnect(lobby);
+    {
+        std::lock_guard lock(linkHudMutex);
+        linkHud=notice;
+    }
+    if(reconnectPanel.load()) return;
     if (MenuOpen()) {
         PollCapture();
         DrawPanel();

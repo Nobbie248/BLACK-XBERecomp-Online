@@ -9,6 +9,7 @@
 #include "app/app.h"
 #include "common/aspect.h"
 #include "common/options.h"
+#include "game/coop.h"
 #include "game/layout.h"
 #include "xdk/d3d8.h"
 #include "xdk/hle.h"
@@ -230,7 +231,7 @@ X86_FUNC(sub_000DA4B0) {
 
 // A list's item before it draws, ebx. Hidden, the HUD draws only the title card's fade: false skips the callback
 bool HudItem(X86Context& ctx, uint8_t*) {
-    if (g_hud && game::g_hide_hud && R32(ctx.ebx + kItemCallback) != kTitleFade) return false;
+    if (g_hud && (game::g_hide_hud || coop::spectating()) && R32(ctx.ebx + kItemCallback) != kTitleFade) return false;
     uint32_t frame = R32(ctx.ebx + kItemFrame);
     float anchor = kCentre;
     for (uint32_t c = g_hud ? R32(g_hud + kHudComponents) : 0; c; c = R32(c + kComponentNext)) {

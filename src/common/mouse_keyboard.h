@@ -10,7 +10,7 @@ namespace input {
 void StartMouse(void* hwnd);     // window thread, the game window is up
 void OnRawInput(void* handle);   // window thread, WM_INPUT
 void ReleaseCursor();            // the game lost the input: the clip goes, held keys wait for release
-void Keyboard(Pad& pad);         // held keys onto port 0's pad
+void Keyboard(Pad& pad, bool orbit = false, bool packOnY = false);         // held keys onto port 0's pad
 // raw mouse counts since the last call, scaled by the settings; false when there are none
 bool TakeMouse(float& dx, float& dy, bool aim);
 

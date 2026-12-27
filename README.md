@@ -1,4 +1,62 @@
-# Black - XBE Recomp
+# BLACK Online Co-op
+
+## Co-op features
+
+- **2–4 players online** — All eight campaign missions available from the start.
+- **Server browser** — Scroll through online and LAN games by name. Check the mission, difficulty, player count, respawn limit, silver weapons (SW), friendly fire (FF) and ping before joining.
+- **Host settings** — Choose the mission, difficulty, player limit, friendly fire and respawn limit. Enable **Silver Weapons** to give the squad unlimited reserve ammo. You still need to reload.
+- **Join in progress** — Start solo and let friends join mid-mission. New arrivals can spectate the squad and spawn on a safe teammate without spending a respawn.
+- **Host migration** — Lose connection? No problem. The game automatically tries to reconnect. If the host drops out, a teammate can take over and keep the mission going.
+- **Shared campaign** — Complete objectives, collect intel and finish missions together. Any player can skip a cutscene.
+- **World sync** — Share enemy waves, allied NPCs, destruction, pickups and weapons dropped during swaps.
+- **Squad healing** — See each teammate’s health and remaining health packs under their name. Aim at an injured teammate up close and hold the heal button for half a second to use one of your packs on them.
+- **Spectating and respawns** — After you die, the camera stays with you for a short time before switching to a teammate. Cycle through living players and confirm a safe spawn once the five-second countdown ends.
+- **Squad tools** — Text chat, down alerts and a scoreboard showing kills, deaths, ping and remaining respawns.
+
+## AI and networking
+
+- **Host control** — The host manages campaign progress, runs allied NPCs and assigns one machine to run enemy AI in each area.
+- **Split squads** — When a player enters an area the host hasn’t loaded, the host can delegate enemy AI to that player’s PC and relay updates to the squad.
+- **Enemy targeting** — BLACK’s original AI checks distance, field of view and cover for every living player.
+- **Expanded AI capacity** — Up from 16 to 64 independent AI controllers for enemies and allies, plus three dedicated controllers for remote players.
+- **Soldier capacity** — 128 total soldier slots, up to 48 bodies and synchronization for up to 64 enemies per area.
+
+These are co-op capacity limits. Mission scripts determine encounter sizes. Single-player retains the original limits.
+
+We built co-op on top of [TGP482’s native PC port](https://github.com/TGP482/BLACK-XBERecomp), starting from [72830d4](https://github.com/TGP482/BLACK-XBERecomp/commit/72830d4bb141a7cabacae659ada14fd71aa2a4b3). Co-op is a work in progress.
+
+## Start a game
+
+Everyone needs the same co-op build and their own game files. We test with the **USA Xbox release**. If you’re building from source, install Python 3 and follow the [build instructions](#building).
+
+Server games use Epic Online Services for device sign-in, lobby discovery and peer connections with relay fallback. LAN works independently. For build requirements, see [co-op setup](COOP.md#internet-hosting).
+
+1. Open **Co-op** and choose **Server** for online play or **LAN** for a local game.
+2. To host, choose **Host Game**. For online play, choose **Public** or **Private**. Create the game, set the mission and squad rules, then select **Start Mission**. For a private game, share the six-character lobby code with your friends.
+3. To join, choose **Join Game**. Scroll with the mouse wheel, arrow keys or D-pad and select a game by name.
+   - **Private online game** — Select **Join by Code** at the bottom of the list and enter the six-character code. This works even when no public games are listed.
+   - **LAN** — If the game doesn’t appear, go back to **LAN > Direct IP** and enter the host’s local address.
+
+You can start solo and let friends join later. If you start together, everyone must reach the mission map before the host can launch it. If the mission is already underway, you’ll join in spectator mode.
+
+## Co-op controls
+
+| Action | Keyboard / mouse | Controller |
+| --- | --- | --- |
+| Heal a nearby teammate | Hold H | Hold D-pad down |
+| Orbit the selected teammate | Mouse | Right stick |
+| Previous living teammate | Left arrow | D-pad Left |
+| Next living teammate | Right arrow | D-pad Right |
+| Confirm spawn or respawn | Enter | A |
+| Show scoreboard | Hold Tab | Hold Back / Select |
+| Open / send / cancel chat | Y / Enter / Esc | — |
+| Pass host to a player (host only) | Type `/host p2` in chat | — |
+| Kick a player (host only) | Type `/kick p2` in chat | — |
+| Ban a player (host only) | Type `/ban p2` in chat | — |
+
+Use `p2`, `p3` or `p4` even if the player has a custom name. The new host becomes P1 and you take their slot. Kicked players can rejoin immediately. Bans last until the host leaves. On LAN, restarting the banned player's game also clears the ban.
+
+## Original PC port
 An unofficial native PC port of the original Xbox version of Black, with extended graphics options, keyboard and mouse support, and other enhancements.
 
 This port was created using the [Xbox XBE Recomp](https://github.com/TGP482/XboxXBE-Recomp) tool.
@@ -71,10 +129,14 @@ This port was created using the [Xbox XBE Recomp](https://github.com/TGP482/Xbox
   - 3 GB for the game files, the compiled game code and saves
 
 ## Building
+
+The default build supports LAN and direct IP. To enable the Server browser and online play, supply your own Epic Online Services SDK and game client credentials as described in [COOP.md](COOP.md). Keep the credentials header outside the repository.
+
 ### 1. Clone the Repository
 Clone this repository using [Git](https://git-scm.com/).
 ```
-git clone https://github.com/TGP482/BLACK-XBERecomp.git
+git clone https://github.com/Nobbie248/BLACK-XBERecomp.git
+cd BLACK-XBERecomp
 ```
 
 ### 2. Add the Required Game Files

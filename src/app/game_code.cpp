@@ -10,6 +10,9 @@
 #endif
 #include <windows.h>
 #include <xinput.h>
+#include <bcrypt.h>
+#include <shlobj.h>
+#include "compiler_hashes.h"
 
 #include <algorithm>
 #include <atomic>
@@ -143,15 +146,65 @@ bool StampFor(const Image& image, const std::vector<uint8_t>& xbe, std::string& 
     return true;
 }
 
-// build.bat's DLL has no stamp: it is current when newer than the executable it was linked against
-bool Current(const Target& target) {
+// Local receipts are outside the distribution and scoped to this exact executable.
+// Portable builds instead pin the expected DLL directly in the executable.
+std::string FileDigest(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return {};
+    BCRYPT_ALG_HANDLE provider{};
+    BCRYPT_HASH_HANDLE hash{};
+    if (BCryptOpenAlgorithmProvider(&provider, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) return {};
+    bool ok = BCryptCreateHash(provider, &hash, nullptr, 0, nullptr, 0, 0) == 0;
+    unsigned char data[32768], digest[32];
+    while (ok && in.read(reinterpret_cast<char*>(data), sizeof(data)).gcount())
+        ok = BCryptHashData(hash, data, ULONG(in.gcount()), 0) == 0;
+    ok = ok && in.eof() && !in.bad() && BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0;
+    if (hash) BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(provider, 0);
+    if (!ok) return {};
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    for (auto b : digest) { result += hex[b >> 4]; result += hex[b & 15]; }
+    return result;
+}
+
+fs::path Receipt(const Image& image) {
+    wchar_t local[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local))) return {};
+    auto exe = FileDigest(ExeDir() / (image.exe + L".exe"));
+    if (exe.empty()) return {};
+    return fs::path(local) / "BLACK-XBERecomp" / "Code" / (exe + ".sha256");
+}
+
+bool TrustedCode(const Image& image) {
+    std::string expected = BLACK_DLL_PIN;
+    if (expected.empty()) {
+        std::ifstream receipt(Receipt(image));
+        if (!(receipt >> expected)) return false;
+    }
+    return expected.size() == 64 && FileDigest(CodeDll(image)) == expected;
+}
+
+bool SaveReceipt(const Image& image) {
+    auto path = Receipt(image);
+    auto digest = FileDigest(CodeDll(image));
+    if (path.empty() || digest.empty()) return false;
     std::error_code ec;
-    fs::file_time_type built = fs::last_write_time(CodeDll(*target.image), ec);
+    fs::create_directories(path.parent_path(), ec);
     if (ec) return false;
-    std::ifstream f(StampFile(*target.image));
-    if (!f) return built > fs::last_write_time(ExeDir() / (target.image->exe + L".exe"), ec);
+    std::ofstream out(path);
+    out << digest;
+    out.close();
+    return bool(out);
+}
+
+bool Current(const Target& target) {
+    const auto& image = *target.image;
+    if (!TrustedCode(image)) return false;
+    if (*BLACK_DLL_PIN) return true;
+    std::ifstream f(StampFile(image));
     std::string line;
-    return std::getline(f, line) && line == target.stamp;
+    return !f || (std::getline(f, line) && line == target.stamp);
 }
 
 // an image's xbe from the game in assets: the extracted file, else the mounted disc image
@@ -177,7 +230,7 @@ std::vector<Target> StaleTargets(const GameFiles& game, const std::vector<Image>
             LOGR("Game code: no %s in the game files, %ls is not built", image.xbe.c_str(), image.exe.c_str());
             continue;
         }
-        if (!StampFor(image, target.xbe, target.stamp) || Current(target)) continue;
+        if (StampFor(image, target.xbe, target.stamp) && Current(target)) continue;
         stale.push_back(std::move(target));
     }
     return stale;
@@ -398,6 +451,7 @@ bool Link(const Target& target, Processes& run) {
         std::wstring hint = L" If the game is already running, close it, then start it again.";
         return RecordFailure(L"Linking " + dll + L" failed." + hint);
     }
+    if (!SaveReceipt(image)) return RecordFailure(L"Could not record the local game DLL checksum.");
     std::ofstream(StampFile(image)) << target.stamp << "\n";
     return true;
 }
@@ -416,10 +470,14 @@ bool Build(std::vector<Target>& targets) {
 
 // what stops a build before it starts, for the player to fix; empty when nothing does
 std::wstring Blocker(const std::vector<Target>& targets) {
+    if (*BLACK_DLL_PIN) return L"Black.dll does not match this portable release. Restore the matching EXE and DLL.";
+    unsigned index = 0;
     for (const wchar_t* tool : {L"clang.exe", L"lld-link.exe", L"xbe_recomp.exe"}) {
         std::error_code ec;
         if (!fs::exists(CompilerDir() / tool, ec))
             return L"The compiler folder is missing files. Extract the whole release again, then start the game.";
+        if (FileDigest(CompilerDir() / tool) != compilerHashes[index++])
+            return std::wstring(tool) + L" failed integrity verification. Restore the complete release.";
     }
     for (const Target& target : targets) {
         if (target.image->config.empty())
@@ -791,11 +849,19 @@ bool PrepareGameCode(const GameFiles& game) {
     std::vector<Target> stale = StaleTargets(game, images);
     for (const Target& target : stale) LOGR("Game code: building %ls.dll", target.image->exe.c_str());
     bool built = stale.empty() || BuildWithWindow(stale);
+    bool loaded = false;
+    if (built) for (const Image& image : images) {
+        if (image.xbe != IMAGE_XBE) continue;
+        auto dll = CodeDll(image);
+        HANDLE file = CreateFileW(dll.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            loaded = TrustedCode(image) && dispatch::Load(dll);
+            CloseHandle(file);
+        }
+    }
     ReleaseMutex(lock);
     CloseHandle(lock);
-    if (!built) return false;
-    for (const Image& image : images)
-        if (image.xbe == IMAGE_XBE && dispatch::Load(CodeDll(image))) return true;
+    if (!built || loaded) return loaded;
     MessageBoxW(nullptr, L"The game's code could not be loaded, see the log in the logs folder.", kGame.title,
                 MB_ICONERROR);
     return false;

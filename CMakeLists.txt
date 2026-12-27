@@ -13,7 +13,7 @@ elseif(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../XboxXBE-Recomp/cmake/XbeRecomp.cmak
     set(SDK ${CMAKE_CURRENT_SOURCE_DIR}/../XboxXBE-Recomp)
 else()
     include(FetchContent)
-    FetchContent_Declare(xbe_sdk GIT_REPOSITORY https://github.com/TGP482/XboxXBE-Recomp.git GIT_TAG main)
+    FetchContent_Declare(xbe_sdk GIT_REPOSITORY https://github.com/TGP482/XboxXBE-Recomp.git GIT_TAG 5698638aed5cdd76975d1d3071adb2d395d1a8e5)
     FetchContent_MakeAvailable(xbe_sdk)
     set(SDK ${xbe_sdk_SOURCE_DIR})
 endif()
@@ -63,7 +63,11 @@ if(NOT GAME_PARTITIONS)
     set(GAME_PARTITIONS 8)
 endif()
 
+include(tools/shaders.cmake)
 add_xbe_image(Black default.xbe game.toml ${GAME_PARTITIONS} game)
+include(tools/online.cmake)
+include(tools/integrity.cmake)
+target_link_libraries(Black PRIVATE winhttp)
 
 # build_info.h for the version resource, rewritten only when the commit changes
 find_package(Git QUIET)
@@ -79,5 +83,18 @@ set_source_files_properties(src/common/version.rc PROPERTIES
     OBJECT_DEPENDS "${BUILD_INFO};${CMAKE_CURRENT_SOURCE_DIR}/src/common/europe.patch")
 target_sources(Black PRIVATE src/common/version.rc)
 add_dependencies(Black build_info)
+set_property(SOURCE src/game/coop.cpp src/game/exit_menu.cpp src/common/online.cpp
+    APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(Black PRIVATE fidelityfx)
 set_target_properties(Black PROPERTIES OUTPUT_NAME BLACK)
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+string(MD5 build_id "${CMAKE_CURRENT_BINARY_DIR}")
+file(TO_CMAKE_PATH "$ENV{TEMP}" scratch)
+set(character_cpp "${scratch}/black-${build_id}/characters.cpp")
+add_custom_command(OUTPUT "${character_cpp}"
+    COMMAND ${CMAKE_COMMAND} "-DPY=${Python3_EXECUTABLE}" "-DOUT=${character_cpp}" -P tests/characters.cmake
+    DEPENDS tests/characters.cmake recompile_Black tests/characters.py "${CMAKE_CURRENT_SOURCE_DIR}/generated/game/codegen.stamp"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    VERBATIM)
+target_sources(Black PRIVATE "${character_cpp}")

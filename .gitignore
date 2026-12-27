@@ -26,3 +26,10 @@ black.toml
 
 # Local temporary folder
 .local
+
+# Local checkout of the matching Xbox SDK
+/sdk/
+
+# Epic Developer Portal game-client exports (all product names)
+*.credentials.h
+*.credentials.h.*

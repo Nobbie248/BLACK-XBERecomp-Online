@@ -23,6 +23,7 @@
 #include "app/app.h"
 #include "common/aspect.h"
 #include "common/menu.h"
+#include "game/coop.h"
 #include "common/options.h"
 
 namespace input {
@@ -293,7 +294,7 @@ struct Held {
     int stick[8] = {};  // move forward back left right, look up down left right
 };
 
-Held PressActions(const Binds& binds, bool play, Pad& p) {
+Held PressActions(const Binds& binds, bool play, Pad& p, coop::PackLayout layout) {
     Held held;
     // in a menu the wheel scrolls, it presses its binds in play only
     auto pressed = [play](int vk) { return GameDown(vk) && (play || !Wheel(vk)); };
@@ -301,7 +302,7 @@ Held PressActions(const Binds& binds, bool play, Pad& p) {
     static bool pause_backs;
     bool pause = false;
     for (size_t i = 0; i < kCount; i++) {
-        int b = kActions[i].button;
+        int b = layout.keyboardButton(kActions[i].button);
         if (b == kHostKey || !std::any_of(binds[i].begin(), binds[i].end(), pressed)) continue;
         held.used = true;
         if (g_text && b != kStart) continue;
@@ -378,7 +379,7 @@ bool TakeMouse(float& dx, float& dy, bool aim) {
     return true;
 }
 
-void Keyboard(Pad& p) {
+void Keyboard(Pad& p, bool orbit, bool packOnY) {
     if (!Active()) {
         g_settle = true;
         return;
@@ -391,7 +392,15 @@ void Keyboard(Pad& p) {
     if (!UpdateSettle(binds)) return;
     bool play = Play();
     bool fixed_down = std::any_of(std::begin(kFixed), std::end(kFixed), Down);
-    Held held = PressActions(binds, play, p);
+    // Reserve the horizontal arrows for orbit selection. Keep physical
+    // D-pad input separate from Q/E and wheel weapon bindings.
+    auto directions = p.buttons & 12u;
+    Held held = PressActions(binds, play, p, {packOnY});
+    if (orbit && play) {
+        bool left = Down(VK_LEFT), right = Down(VK_RIGHT);
+        p.buttons = uint16_t((p.buttons & ~12u) | directions | (left ? 4 : 0) | (right ? 8 : 0));
+        if (left || right) held.stick[6] = held.stick[7] = 0;
+    }
     // Enter, Space and Backspace act in menus only; in play they do what they are bound to, in a name they type
     bool confirm = !play && !g_text && (Down(VK_RETURN) || Down(VK_SPACE));
     if (confirm || NowMs() < g_confirm_until) p.analog[0] = 0xFF;
