@@ -1,5 +1,9 @@
 # BLACK Online Co-op
 
+<p align="center">
+  <img src="docs/black-coop.gif" alt="BLACK Online Co-op gameplay">
+</p>
+
 ## Co-op features
 
 - **2–4 players online** — All eight campaign missions available from the start.
