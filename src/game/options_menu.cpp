@@ -121,7 +121,9 @@ struct Field {
 };
 enum { kTitle, kEntry, kName = kEntry + kEntries, kValue = kName + kSlots, kFields = kValue + kSlots };
 constexpr uint32_t kFieldSize = 64;
-Field g_fields[kFields];
+static uint32_t headingVariable{};
+constexpr int kHeadingField=kFields+1+19;
+Field g_fields[kHeadingField+3];
 
 struct Page {
     const Host* host = nullptr;
@@ -639,7 +641,37 @@ void OptionsMenu(X86Context& ctx, uint8_t*) {
     ctx = saved;
 }
 
+// Flash builds the text run from a transient descriptor at 102F66.
+// Change only the title field's face, without modifying the shared button font.
+X86_EXTERN_FUNC(__imp__sub_00118A20);
+X86_FUNC(sub_00118A20) {
+    if(R32(ctx.esp)==0x102f6c && ctx.esi && ctx.esi==g_fields[kHeadingField].data &&
+       R32(ctx.esi+flash::kFieldString) &&
+       R32(ctx.esi+flash::kFieldString)==headingVariable){
+        W32(R32(ctx.esp+4),0x28e650); // ITC Machine Std
+    }
+    __imp__sub_00118A20(ctx,base);
+}
+
 namespace game {
+bool CoopRow(X86Context& ctx, unsigned index, uint32_t clip, const char* text) {
+    if(clip) {
+        if(!Show(ctx,kFields+1+index,clip,nullptr,text)) return false;
+        if(kFields+1+index==kHeadingField){
+            auto data=g_fields[kFields+1+index].data;
+            headingVariable=R32(data+flash::kFieldString);
+            W32(data+0x24,0xffffffff);
+            G<float>(data+0x60)=30.f;
+            G<float>(data+0x5c)=38.f;
+        }
+        return true;
+    }
+    Write(g_fields[kFields+1+index],text);
+    return true;
+}
+bool CoopLabel(X86Context& ctx, uint32_t clip) {
+    return Show(ctx, kFields, clip, nullptr, "CO-OP");
+}
 
 // mouse.cpp: a key binding takes the next click
 bool OptionsCapturing() { return g_page.capture != 0; }

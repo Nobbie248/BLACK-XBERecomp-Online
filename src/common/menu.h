@@ -9,6 +9,14 @@ namespace app {
 bool MenuOpen();
 bool Capturing();  // a key binding waits for a key
 void ToggleMenu();
+enum class LinkNotice { None, Lost, Retry, Hidden, Restored };
+struct LinkHud {
+    LinkNotice mode{};
+    unsigned seat{},room{},seconds{},attempts{};
+    int hover{};
+};
+LinkHud ReconnectHud();
+bool ReconnectInput(bool confirm,bool dismiss,bool reopen=false);
 void ToggleTextureReplacement();  // the bind's: flips and saves the setting
 void DrawUi(double fps);
 // the game menus' cursor (HCURSOR): cursor.png beside the exe sized to the frame, else the system arrow

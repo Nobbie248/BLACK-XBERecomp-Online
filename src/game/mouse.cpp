@@ -13,6 +13,7 @@
 #include "common/options.h"
 #include "core/log.h"
 #include "game/flash.h"
+#include "game/coop.h"
 #include "game/layout.h"
 #include "xdk/hle.h"
 
@@ -74,6 +75,7 @@ void MouseLook(X86Context& ctx, uint8_t*) {
         pitch += dy * kDegrees;
     }
     gyro::Turn turn = gyro::Take(game::Opt().gyro);
+    if(coop::pausePage() || coop::typing() || coop::endScreen() || app::MenuOpen()) return;
     if (!app::MenuOpen()) {
         bool invert = G<uint8_t>(ctx.esi + kControllerInvertY);
         yaw += turn.yaw;
@@ -92,6 +94,10 @@ bool AimAssist(X86Context&, uint8_t*) { return game::Opt().aim_assist && !input:
 
 // the look update: xmm3 the stick's yaw speed, xmm0 its pitch speed, before the zoom scale and frame time
 void StickLook(X86Context& ctx, uint8_t*) {
+    if(coop::enabled() && (coop::pausePage() || coop::typing() || coop::endScreen() || app::MenuOpen())) {
+        ctx.xmm[3].f[0]=ctx.xmm[0].f[0]=0;
+        return;
+    }
     if (input::KeyboardActive()) return;
     const game::Options& o = game::Opt();
     bool zoomed = Zoomed(ctx);
@@ -110,6 +116,11 @@ constexpr uint32_t kHoldAimWeapon = 0x18;  // esp offset of the weapon at the ho
 // ebx the player's controller past the game's toggle aim, scopes and all.
 // A toggle on a weapon that cannot aim would stay on and aim the next weapon.
 void HoldAim(X86Context& ctx, uint8_t*) {
+    // Same active profile and health-pack action used by 1ECD03.
+    if(coop::seat()){
+        auto layout=R32(0x2F3BD4);
+        if(layout)coop::setPackLayout(R32(layout+0x84));
+    }
     bool hold = input::KeyboardActive() ? game::Opt().hold_aim : game::Opt().controller_hold_aim;
     if (!hold && CanAim(R32(ctx.esp + kHoldAimWeapon))) return;
     G<uint8_t>(ctx.ebx + kControllerAimWanted) = G<uint8_t>(ctx.ebx + kControllerAimHeld);
@@ -382,6 +393,9 @@ void Menu(X86Context& ctx, uint32_t ui) {
 }
 
 }  // namespace
+
+// CursorInput may walk the button ring for several ticks to reach a click.
+bool MenuPointerSeeking() { return g_aim.button!=0; }
 
 // ebp the front end, after it took the pad's menu input and before the Flash player runs the page's script
 void MenuCursor(X86Context& ctx, uint8_t*) {

@@ -14,7 +14,9 @@
 #include <toml++/toml.hpp>
 
 #include "app/app.h"
+#include "game/coop.h"
 #include "audio/audio.h"
+#include "sound/peer.h"
 #include "common/menu.h"
 #include "common/monitor.h"
 #include "common/mouse_keyboard.h"
@@ -25,6 +27,8 @@ namespace game {
 
 namespace {
 
+static std::atomic<unsigned> menuPress{};
+static std::atomic<ULONGLONG> chatClosed{};
 constexpr uint32_t kHostApplyDisplay = WM_APP + 1;  // main.cpp's kApplyDisplay
 constexpr intptr_t kKeyWasDown = 1 << 30;  // WM_KEYDOWN lParam: a held key's repeat
 
@@ -48,6 +52,29 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
             break;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
+            if(msg==WM_KEYDOWN && coop::pausePage() && !MenuOpen() &&
+               (wp==VK_RETURN || wp==VK_ESCAPE || wp==VK_UP || wp==VK_DOWN)) {
+                if(!(lp&kKeyWasDown)) menuPress=unsigned(wp);
+                *result=0;return true;
+            }
+            if(msg==WM_KEYDOWN && !MenuOpen() && coop::enabled() && coop::inMission() && !coop::endScreen() &&
+               (coop::typing() || (wp=='Y' && !coop::pausePage() && !(lp&kKeyWasDown)))) {
+                if(!coop::typing() || wp==VK_RETURN || wp==VK_ESCAPE || wp==VK_BACK) {
+                    if(!(lp&kKeyWasDown) || wp==VK_BACK) coop::chatKey(int(wp));
+                } else {
+                    BYTE keys[256]{}; WCHAR chars[4]{};
+                    if(GetKeyboardState(keys) && ToUnicode(UINT(wp),UINT(lp>>16)&255,keys,chars,4,4)==1 &&
+                       chars[0]>=32 && chars[0]<=126) coop::chatKey(int(chars[0]));
+                }
+                if(!coop::typing()) chatClosed=GetTickCount64()+200;
+                *result=0;return true;
+            }
+            // Catch short Enter taps between pad polls and ignore key repeats.
+            if (msg == WM_KEYDOWN && wp == VK_RETURN && !MenuOpen() && coop::spectating()) {
+                if (!(lp & kKeyWasDown)) coop::requestRespawn();
+                *result = 0;
+                return true;
+            }
             if (!(lp & kKeyWasDown) && input::PanelKey(int(wp))) {
                 ToggleMenu();
                 *result = 0;
@@ -137,8 +164,124 @@ void Pad(int port, input::Pad& pad) {
     if (port == 0) pad.connected = true;
     if (Opt().invert_controller_x) pad.rx = int16_t(-1 - pad.rx);  // not plain negation: -32768 has no positive
     ApplyDeadZone(pad, Opt().controller_dead_zone);
+    bool confirm=pad.analog[0]>64,back=pad.analog[1]>64;
+    const auto pack = port==0 && coop::seat() && coop::inMission() && !coop::pausePage() &&
+        !coop::endScreen() && !coop::spectating() ? coop::packLayout() : coop::PackLayout{};
     if (app::MenuOpen()) pad = input::Pad{.connected = pad.connected};
-    else if (port == 0) input::Keyboard(pad);
+    else if (port == 0) input::Keyboard(pad, coop::spectating(), pack.onY);
+    // Local integration harness. Read one virtual pad command from the test directory.
+    static const char* script = std::getenv("BLACK_TEST_PAD");
+    static bool manualPlay=false;
+    if (port == 0 && script && !manualPlay) {
+        static ULONGLONG next = 0;
+        static int command = 0;
+        auto now = GetTickCount64();
+        if (now >= next) {
+            next = now + 40;
+            command = 0;
+            if (FILE* f = std::fopen(script, "r")) {
+                command = std::fgetc(f);
+                std::fclose(f);
+            }
+        }
+        // Release the launch harness permanently for interactive play.
+        if (command == '!') manualPlay=true;
+        else pad = input::Pad{.connected = true};
+        if (command == 'A') pad.analog[0] = 255;
+        if (command == 'B') pad.analog[1] = 255;
+        if (command == 'S') pad.buttons = 16;
+        if (command == 'T') pad.buttons = 32;
+        if (command == 'D') pad.buttons = 2;
+        if (command == 'C') pad.buttons = 64;
+        if (command == 'G') pad.analog[6] = 255;
+        if (command == 'F') pad.analog[7] = 255;
+        if (command == 'W') pad.ly = 24000;
+        if (command >= '1' && command <= '8' && std::getenv("BLACK_TEST_WALK")) {
+            // Clockwise from forward, with constant stick magnitude.
+            static constexpr short axis[]={0,13000,18400,13000,0,-13000,-18400,-13000};
+            int i=command-'1';
+            static constexpr short full[]={0,23170,32767,23170,0,-23170,-32767,-23170};
+            auto stick=std::getenv("BLACK_TEST_RUN")?full:axis;
+            pad.lx=stick[i];
+            pad.ly=stick[(i+2)%8];
+        }
+        if (command == 'X') pad.analog[2] = 255;
+        if (command == 'E') pad.buttons = 8;
+        if (command == 'U') pad.ry = 18000;
+        if (command == 'J') pad.ry = -18000;
+        if (command == 'L') pad.rx = -18000;
+        if (command == 'R') pad.rx = 18000;
+    }
+    if(port==0 && coop::enabled()) {
+        static bool prevA=false,prevB=false,prevStart=false,blockA=false,blockB=false,blockStart=false;
+        confirm=confirm || pad.analog[0]>64;
+        back=back || pad.analog[1]>64;
+        bool start=(pad.buttons&16)!=0;
+        bool panel=app::ReconnectInput(confirm && !prevA,back && !prevB,start && !prevStart);
+        bool pressedStart=start&&!prevStart;
+        prevA=confirm; prevB=back; prevStart=start;
+        // Consume the whole button press, including frames after the dialog closes.
+        blockA=confirm && (panel || blockA);
+        blockB=back && (panel || blockB);
+        blockStart=start && (panel || blockStart);
+        bool play=coop::inMission() && !coop::endScreen() && !coop::spectating() &&
+            !panel && !app::MenuOpen() && !coop::pausePage() && !pressedStart &&
+            !coop::typing() && GetTickCount64()>=chatClosed.load();
+        coop::packInput(pack.read(pad,play),play);
+        if(panel) {pad=input::Pad{.connected=true};return;}
+        if(blockA) pad.analog[0]=0;
+        if(blockB) pad.analog[1]=0;
+        if(blockStart) pad.buttons &= ~16u;
+        if(coop::endScreen()) {
+            // Flash still needs confirm, back and directional navigation.
+            unsigned directions=pad.buttons&15;
+            if(pad.ly>16000) directions|=1;
+            if(pad.ly<-16000) directions|=2;
+            if(pad.lx<-16000) directions|=4;
+            if(pad.lx>16000) directions|=8;
+            auto a=pad.analog[0],b=pad.analog[1];
+            pad=input::Pad{.connected=true};
+            pad.buttons=directions;
+            pad.analog[0]=a;pad.analog[1]=b;
+            coop::holdScores(false);
+            return;
+        }
+        bool scores=coop::inMission() && !coop::pausePage() && !app::MenuOpen() &&
+                    ((pad.buttons&32) || (GetActiveWindow() && GetAsyncKeyState(VK_TAB)<0));
+        coop::holdScores(scores);
+        if(scores) pad.buttons &= ~32u;
+        if(coop::typing() || GetTickCount64()<chatClosed.load()) {
+            coop::holdScores(false);
+            pad=input::Pad{.connected=true};return;
+        }
+        if(coop::inMission() && !app::MenuOpen() && !coop::pausePage() && pressedStart && !blockStart) {
+            coop::setPausePage(true);
+            blockStart=true;
+            pad=input::Pad{.connected=true};return;
+        }
+        if(coop::pausePage()) {
+            const auto key=menuPress.exchange(0);
+            unsigned dirs=pad.buttons&15;
+            if(pad.ly>16000 || key==VK_UP) dirs|=1;
+            if(pad.ly<-16000 || key==VK_DOWN) dirs|=2;
+            if(pad.lx<-16000) dirs|=4;
+            if(pad.lx>16000) dirs|=8;
+            auto a=pad.analog[0],b=pad.analog[1];
+            pad=input::Pad{.connected=true};
+            pad.buttons=dirs;
+            pad.analog[0]=key==VK_RETURN?255:a;
+            pad.analog[1]=(key==VK_ESCAPE || (pressedStart && !blockStart))?255:b;
+            coop::holdScores(false);
+            return;
+        } else if(coop::spectating()) {
+            coop::cyclePlayer((pad.buttons&4)!=0,(pad.buttons&8)!=0);
+            coop::confirmRespawn(pad.analog[0]>64);
+            auto x=pad.rx,y=pad.ry;
+            pad=input::Pad{.connected=true};
+            pad.rx=x; pad.ry=y;
+            if(start && !blockStart) pad.buttons|=16;
+        }
+    }
 }
 
 // the vibration at the rumble intensity, none while the keyboard and mouse are in use
@@ -196,6 +339,7 @@ void Load(const void* table) {
 
 // after the settings load, before boot
 void Init() {
+    sound::InstallPeerMixer();
     if (!g_settings_read) {
         app::Get().custom_textures = kCustomTexturesDefault;
         app::Get().fps_cap = app::kFpsCapRefresh;

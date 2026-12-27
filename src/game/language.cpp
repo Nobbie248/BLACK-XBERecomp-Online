@@ -62,7 +62,9 @@ void GameLanguage(X86Context&, uint8_t*) {
 // Queues a speech line (eax the sound manager, edx the line). In the first level the US build only lets English lines
 // play; the Europe disc has that level's speech in every language
 X86_EXTERN_FUNC(__imp__sub_001407A0);
+extern bool SkipLateOpeningSpeech(X86Context& ctx);
 X86_FUNC(sub_001407A0) {
+    if(SkipLateOpeningSpeech(ctx)){ctx.esp+=4;return;}
     uint32_t language = R32(kLanguage);
     W32(kLanguage, kUs.index);
     __imp__sub_001407A0(ctx, base);

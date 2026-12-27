@@ -14,6 +14,11 @@
 using namespace kernel;
 using namespace layout;
 
+// Keep the native timing around both the original and expanded co-op paths.
+void CoopWeaponTick(X86Context&,uint8_t*,uint32_t);
+void CoopAnimationTick(X86Context&,uint32_t,uint32_t);
+void CoopAiTick(X86Context&,uint8_t*);
+
 // Time
 
 constexpr uint32_t kFrameCount = 0x2F4368;
@@ -191,7 +196,7 @@ X86_FUNC(sub_001EEFD0) {
     float& wait = G<float>(weapon + kWeaponWait);
     float rest = wait;
     float dt = Dt();
-    __imp__sub_001EEFD0(ctx, base);
+    CoopWeaponTick(ctx, base, weapon);
     uint32_t me = R32(weapon + kWeaponOwner);
     if (me == Player()) {
         if (R32(weapon + kWeaponState) != 1 || wait != rest) g_idle_early = false;
@@ -213,7 +218,7 @@ constexpr uint32_t kFadeSize = 0x28;
 constexpr uint32_t kAnimClipFadeSlot = 0x1C8;  // the current fade
 constexpr uint32_t kFireLoopHash = 0x6D9D2AC0;
 
-static bool IsFireClip(const std::string& name) {
+bool IsFireClip(const std::string& name) {
     static const char* fire[] = {"S_100", "S_110", "S_114", "S_130", "S_170", "S_176"};
     bool fired = false;
     for (auto f : fire) fired |= name.size() >= 5 && name.compare(name.size() - 5, 5, f) == 0;
@@ -227,6 +232,7 @@ X86_FUNC(sub_0017B130) {
     uint32_t ac = R32(ctx.esp + 4);
     uint32_t from = R32(ac + kAnimFrom);
     uint32_t clip = R32(ac + kAnimClip);
+    CoopAnimationTick(ctx, ac, clip);
     if (R32(ac + kAnimOwner) != Player() || !clip) return __imp__sub_0017B130(ctx, base);
     int16_t slot = G<int16_t>(clip + kAnimClipFadeSlot);
     uint32_t fade = clip + kAnimClipFades + slot * kFadeSize;
@@ -268,7 +274,7 @@ X86_FUNC(sub_001B3420) {
     uint32_t at = ctx.ebx + kAiTurn;
     uint32_t turn = R32(at);
     if (!g_game_tick) W32(at, ~0u);
-    __imp__sub_001B3420(ctx, base);
+    CoopAiTick(ctx, base);
     if (!g_game_tick) W32(at, turn);
 }
 
