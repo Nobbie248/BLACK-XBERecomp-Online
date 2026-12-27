@@ -135,8 +135,8 @@ The default build supports LAN and direct IP. To enable the Server browser and o
 ### 1. Clone the Repository
 Clone this repository using [Git](https://git-scm.com/).
 ```
-git clone https://github.com/Nobbie248/BLACK-XBERecomp.git
-cd BLACK-XBERecomp
+git clone https://github.com/Nobbie248/BLACK-XBERecomp-Online.git
+cd BLACK-XBERecomp-Online
 ```
 
 ### 2. Add the Required Game Files
