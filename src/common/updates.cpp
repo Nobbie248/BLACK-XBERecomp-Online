@@ -14,7 +14,7 @@
 
 namespace updates {
 namespace {
-constexpr unsigned version = 6;
+constexpr unsigned version = 7;
 using Bytes = std::vector<unsigned char>;
 using Handle = std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
 namespace fs = std::filesystem;
