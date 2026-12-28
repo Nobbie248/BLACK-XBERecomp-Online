@@ -18,6 +18,15 @@ void selectLan(const LanGame& game);
 void closeLanList();
 inline constexpr unsigned EnemyCount=64;
 inline constexpr unsigned missionMaps[]={0,1,5,3,4,6,7,8};
+// The upper and lower flights of Asylum's second stairwell overlap in X/Z.
+// Use eye height on the landings, with a gap between descent and return.
+enum class AsylumLanding { None, Upper, Lower };
+inline constexpr AsylumLanding asylumLanding(float x,float y,float z) {
+    const bool stairs=z>=-21.f && z<=-6.f;
+    if(y<9.f && (x<=-381.f || (stairs && x<-371.f))) return AsylumLanding::Lower;
+    if(stairs && x<-358.f && x>-375.f && y>10.f && y<14.f) return AsylumLanding::Upper;
+    return AsylumLanding::None;
+}
 unsigned respawnLimit();
 bool friendlyFire();
 void toggleFriendlyFire();

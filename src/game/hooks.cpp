@@ -651,16 +651,23 @@ X86_FUNC(sub_001B73B0){
        !coop::spectating() && !coop::pendingJoin().mission && !advanceUnit && !restoreUnit){
         auto current=R32(world+0x5af0);
         auto target=R32(ctx.esp+4);
+        // There is no eighth unit to prefetch. Activate the last room
+        // without retiring its stairs, including a queued script request.
+        if(target==7 && AsylumPassage(world,target)){
+            asylumActivate=7;
+            ctx.esp+=8;
+            return;
+        }
         auto next=world+((target&1)?0x49d0:0x5250);
         if(AsylumPassage(world,target) && (target>current+1 || R32(world+0x5ae8) ||
-           ((current==5 || current==7) && (R32(next)!=28 || R32(next+4)!=target ||
+           (current==5 && (R32(next)!=28 || R32(next+4)!=target ||
              R32(next+8)!=target || !G<uint8_t>(next+0x38))))){
             asylumAdvance=std::max(asylumAdvance,target);
             combatLog("asylum queued advance %u\n",target);
             ctx.esp+=8;
             return;
         }
-        if((current==4 || current==6) && target==current+1){
+        if(current==4 && target==5){
             if(!heldStairs) combatLog("asylum retaining stairs %u\n",current);
             heldStairs=current;
             ctx.esp+=8;
@@ -2370,8 +2377,16 @@ static void ApplyProps(X86Context ctx) {
         bool active=ready && G<uint8_t>(adjacent+0x38);
         if(current>=asylumAdvance) asylumAdvance=0;
         if(current>=asylumActivate || (asylumActivate==current+1 && active)) asylumActivate=0;
-        bool stairs=current==4 || current==6;
-        bool pastDoor=stairs && (heldStairs || active) && x<(current==4 ? -336.f : -407.f);
+        bool pastDoor=current==4 && (heldStairs || active) && x<-336.f;
+        // The exit script can be missed if the player crosses a trigger
+        // before its unit is ready. Recover through the normal loader.
+        const auto landing=coop::asylumLanding(x,G<float>(Player()+0x104),G<float>(Player()+0x108));
+        const bool upper=landing==coop::AsylumLanding::Upper;
+        const bool lower=landing==coop::AsylumLanding::Lower;
+        if(lower && (current==5 || (current==6 && !active)) && AsylumPassage(world,7))
+            asylumActivate=7;
+        else if(upper && current==5 && !active && !asylumActivate && AsylumPassage(world,6))
+            asylumActivate=6;
         if(asylumAdvance || asylumActivate>current+1 || pastDoor){
             // Do not let the stair hold swallow the next room's trigger.
             combatLog("asylum advance %u at %.1f\n",current+1,x);
@@ -2381,13 +2396,14 @@ static void ApplyProps(X86Context ctx) {
             auto call=ctx;call.esi=world;call.ecx=current;
             CallGuest(call,0x1c7620,{});
             combatLog("asylum replay activation %u\n",current+1);
-        }else if(!asylumActivate && !active && ready &&
-                 ((current==5 && x>-333.f && std::abs(G<float>(Player()+0x108)+12.f)<4.f &&
-                   std::abs(G<float>(Player()+0x104)-11.65f)<3.f) || (current==7 && x>-396.f))){
+        }else if(!asylumActivate && ready &&
+                 ((current==6 && upper && x>-371.f) ||
+                  (current==5 && x>(active ? -321.f : -333.f) && std::abs(G<float>(Player()+0x108)+12.f)<4.f &&
+                   std::abs(G<float>(Player()+0x104)-11.65f)<3.f))){
             // Only backtrack at the entrance. Crossing its X coordinate
             // elsewhere in the arena must never evict the exit corridor.
             restoreUnit=current-1;
-            heldStairs=restoreUnit;
+            if(restoreUnit==4) heldStairs=4;
         }
     }
     if(restoreUnit && !R32(world+0x5ae8) && R32(world+0x5ae0)==28) {

@@ -775,6 +775,15 @@ int main(int argc, char **argv) {
         }));
         assert(std::abs(accepted-1.f)<1e-5);
         assert(!openingSpot([](float,float){return false;}));
+        assert(asylumLanding(-369,11.65f,-12)==AsylumLanding::Upper);
+        assert(asylumLanding(-374,11.65f,-12)==AsylumLanding::Upper);
+        assert(asylumLanding(-374,9.5f,-12)==AsylumLanding::None);
+        assert(asylumLanding(-374,8.4f,-12)==AsylumLanding::Lower);
+        assert(asylumLanding(-373.5f,-2.18f,-11.5f)==AsylumLanding::Lower);
+        assert(asylumLanding(-383,-2.18f,-11.5f)==AsylumLanding::Lower);
+        assert(asylumLanding(-350,11.65f,-12)==AsylumLanding::None);
+        assert(asylumLanding(-370,11.65f,-25)==AsylumLanding::None);
+        puts("PASS Asylum stair landings and lower exit recovery");
         puts("PASS four spawn slots and rotated headings");
         {
             uint8_t active=1;
