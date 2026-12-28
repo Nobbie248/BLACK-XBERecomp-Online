@@ -973,6 +973,31 @@ int main(int argc, char **argv) {
             }
         }
         {
+            auto now=Clock::now();
+            slot=1; owner=1; areaId=0;
+            for(int i=0;i<3;i++){
+                links[i]=std::make_unique<Link>();
+                auto& peer=*links[i];
+                peer.hosting=peer.live=true;
+                peer.last=peer.seen=now;
+                peer.area=0x401;
+                peer.assigned=i+2;
+            }
+            pump({},now);
+            for(auto& l:links) assert(!l->assigned);
+            authorize(0,{70,80,0,90});
+            streamingArea(0x401,1);
+            pump({},now);
+            assert(controlsEnemies() && encounters.entries[0].spawn==80);
+            for(auto& l:links)assert(l->assigned==1 && l->group==15);
+            links[1]->area=0x403;
+            pump({},now);
+            assert(links[1]->assigned==3 && links[0]->assigned==1);
+            for(auto& l:links)l.reset();
+            slot=0;areaId=streamState=0;areaMask=15;encounters={};board={};
+            puts("PASS early P2-P4 wait for host, preserve initial spawns and delegate later areas");
+        }
+        {
             auto at=Clock::now();
             clearBackup();
             slot=1; owner=1; areaId=501; session=71; progress={5,1};
@@ -1156,6 +1181,19 @@ int main(int argc, char **argv) {
             assert(!respawnLimit() && canRespawn());
             resetPickups();
             puts("PASS host respawn limit, attempt reset and unlimited mode");
+            unsigned fallen=0;
+            board.mask=7;
+            roster[1].equipped=Fallen;
+            roster[2].trigger=Down; // waiting to join
+            roster[3].equipped=Fallen; // disconnected
+            localScoreFallen=true;
+            scores(&fallen);
+            assert(fallen==3);
+            roster[1]={};localScoreFallen=false;
+            scores(&fallen);
+            assert(!fallen);
+            roster[2]={};roster[3]={};board={};
+            puts("PASS scoreboard marks fallen players only, clearing on respawn");
             unsigned maps[]={0,1,5,3,4,6,7,8};
             for(auto id:maps) {
                 queueMission();
@@ -1234,6 +1272,16 @@ int main(int argc, char **argv) {
             }
             resetChat();slot=3;
             puts("PASS host-only kick and ban, invalid slots, UDP notice, blocked reconnect and vacant slot reuse");
+            const std::string full=std::string("Meet me by the stairs! ")+std::string(31,'x');
+            assert(full.size()==54);
+            chatKey('Y');
+            for(char ch:full)chatKey(ch);
+            chatKey('Z');
+            assert(chatView().draft==full);
+            chatKey(13);
+            assert(chatView().lines[3]=="P3  "+full);
+            auto longPacket=chat[3].msg;
+            resetChat();
             chatKey('Y'); chatKey('a'); chatKey(27);
             assert(!typing() && !chatView().lines[3][0]);
             chatKey('Y');chatKey('h');chatKey('x');chatKey(8);chatKey('i');chatKey(13);
@@ -1257,6 +1305,13 @@ int main(int argc, char **argv) {
             resetChat();Sleep(20);receiver.tick({},Clock::now());
             assert(!std::strcmp(chatView().lines[3],"P3  hi"));
             assert(!chatView().down[3]);
+            resetChat();slot=1;
+            longPacket.sequence=++chatSeq;
+            m=longPacket;send();
+            assert(chatView().lines[3]=="P3  "+full);
+            m.text[ChatLimit]='x';m.sequence=++chatSeq;send();
+            assert(!chatView().lines[2][0]);
+            puts("PASS mixed-case 54-character chat over UDP and unterminated input rejection");
             resetChat(); slot=3; myName="RAVEN";
             playerDeath();
             assert(chatView().down[3] && !std::strcmp(chatView().lines[3],"RAVEN down"));

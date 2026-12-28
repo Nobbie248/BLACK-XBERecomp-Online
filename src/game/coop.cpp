@@ -347,13 +347,13 @@ constexpr uint32_t HealNotice=0x4845414c; // local display only
 constexpr uint32_t DownNotice=0x444f574e;
 struct ChatPacket {
     uint32_t magic,room,sequence,level,attempt,source,identity;
-    char text[28];
+    char text[ChatLimit+1];
 };
 struct ChatEntry { ChatPacket msg; Clock::time_point at; };
 static ChatEntry chat[4]{};
 static unsigned chatSeq;
 static std::atomic<bool> editing{};
-static char draft[28]{};
+static char draft[ChatLimit+1]{};
 static Clock::time_point chatActivity;
 struct PickupNotice { unsigned flags,done,total; };
 static std::deque<PickupNotice> notices;
@@ -368,7 +368,7 @@ static void resetChat(){
 static bool chatChar(unsigned char c){return c>=32 && c<=126 && c!='%';}
 static std::string cleanName(const char* data);
 static void appendChat(ChatPacket m,Clock::time_point now){
-    if(!m.text[0] || !m.sequence || m.source<1 || m.source>4 || m.text[27]) return;
+    if(!m.text[0] || !m.sequence || m.source<1 || m.source>4 || m.text[ChatLimit]) return;
     for(char c:m.text) if(c && !chatChar(c)) return;
     for(auto& e:chat) if(e.msg.source==m.source && e.msg.identity==m.identity &&
         int32_t(m.sequence-e.msg.sequence)<=0) return;
@@ -426,6 +426,7 @@ static unsigned retryFlags() {
 }
 static std::atomic<bool> scoreHeld{};
 static Board board{};
+static bool localScoreFallen=false;
 static uint32_t localKills[4]{},localDeaths;
 struct ScorePacket {
     uint32_t magic,room,sequence,level,attempt,session;
@@ -1756,10 +1757,10 @@ ChatView chatView(){
         const auto& msg=chat[i].msg;
         v.down[i]=msg.magic==DownNotice;
         v.healed[i]=msg.magic==HealNotice;
-        if(msg.magic==AdminNotice) std::snprintf(v.lines[i],44,"%s",msg.text);
-        else if(v.healed[i]) std::snprintf(v.lines[i],44,"%.12s healed you",msg.text);
-        else if(v.down[i]) std::snprintf(v.lines[i],44,"%.12s down",msg.text);
-        else std::snprintf(v.lines[i],44,"%s  %.27s",label(msg.source).c_str(),msg.text);
+        if(msg.magic==AdminNotice) std::snprintf(v.lines[i],sizeof v.lines[i],"%s",msg.text);
+        else if(v.healed[i]) std::snprintf(v.lines[i],sizeof v.lines[i],"%.12s healed you",msg.text);
+        else if(v.down[i]) std::snprintf(v.lines[i],sizeof v.lines[i],"%.12s down",msg.text);
+        else std::snprintf(v.lines[i],sizeof v.lines[i],"%s  %s",label(msg.source).c_str(),msg.text);
     }
     return v;
 }
@@ -1777,7 +1778,7 @@ void chatKey(int key){
         }
         draft[0]=0;editing=false;
     } else if(key==8 && n) draft[n-1]=0;
-    else if(key>=32 && key<=126 && chatChar(key) && n<27) {
+    else if(key>=32 && key<=126 && chatChar(key) && n<ChatLimit) {
         draft[n]=char(key);draft[n+1]=0;
     }
 }
@@ -1957,14 +1958,18 @@ void streamingArea(unsigned area,unsigned stream) {
     streamState=stream;
     if(!slot || area==areaId || area>65535) return;
     std::memset(audit::living,0,sizeof(audit::living));
+    // Native spawners can run before the first camera sample. Keep the
+    // host's opening authorizations through that first area registration.
+    const bool opening=slot==1 && !areaId && area && owner==1;
     areaId=area;
-    owner=0;
+    owner=opening?1:0;
     for(auto& l:links) if(l) {
         l->encounterAt=l->rosterAt=l->moveAt=l->fightAt=l->rocketAt={};
         l->incomingEncounters={}; l->incoming={}; l->movement={}; l->roster={}; l->launches={};
     }
     areaMask=1u<<(slot-1);
-    encounters={}; fight={}; cast={}; motion={}; rockets={};
+    if(!opening) encounters={};
+    fight={}; cast={}; motion={}; rockets={};
     for(auto& e:outgoing.enemies) e={};
     for(auto& b:bones) b={};
     for(auto& t:requestTimes) t={};
@@ -2211,7 +2216,7 @@ bool begin(bool host, uint32_t address, uint32_t room, int guest, Route route,un
     retryChoice=Retry::None; retryLevel=retryAttempt=0; retryApplied=false;
     upcoming=0;entryMap={};clearStart();nextState=participants=0; lastSelect={}; missionFailed=false; dockFlags=0;
     clearBackup();
-    board={}; localDeaths=0; scoreHeld=false;
+    board={}; localDeaths=0; scoreHeld=false; localScoreFallen=false;
     std::fill_n(localKills,4,0u);
     for(auto& entry:loot) entry={};
     for(auto& l:links) if(l) l->clearStats();
@@ -2232,7 +2237,11 @@ bool begin(bool host, uint32_t address, uint32_t room, int guest, Route route,un
     rockets={};
     areaId=0; owner=1; areaMask=15;
     motion={}; cast={}; encounters={};
-    for(auto& l:links) if(l) {l->incomingEncounters={};l->encounterAt={};}
+    for(auto& l:links) if(l) {
+        l->incomingEncounters={};l->encounterAt={};
+        l->area=l->peerUnit=0;l->assigned=1;l->group=15;
+        l->reportedOwner=false;
+    }
     for(auto& b:bones) b={};
     for(auto& p:roster) p={};
     for(auto& v:motionView) v={};
@@ -2258,9 +2267,18 @@ bool enabled() {
         // The automated multi-instance launcher is local to this machine.
         const char *key=std::getenv("BLACK_ROOM");
         auto number=std::getenv("BLACK_SLOT");
-        return key && std::getenv("BLACK_LOCAL_PAIR") &&
-               begin(std::getenv("BLACK_HOST")!=nullptr,htonl(INADDR_LOOPBACK),
-                     std::strtoul(key,nullptr,10),number?std::atoi(number):2);
+        if(!key || !std::getenv("BLACK_LOCAL_PAIR") ||
+           !begin(std::getenv("BLACK_HOST")!=nullptr,htonl(INADDR_LOOPBACK),
+                  std::strtoul(key,nullptr,10),number?std::atoi(number):2)) return false;
+        // A lobby already committed the map for a simultaneous start. Let
+        // the local harness exercise that path with a faster-loading guest.
+        const char* early=std::getenv("BLACK_TEST_EARLY_GUEST");
+        if(std::getenv("BLACK_TEST_PAD") && early && *early>='1' && *early<='8' && !early[1]){
+            choice=unsigned(*early-'1');
+            if(slot==1) queueMission();
+            else committedMission=missionMaps[choice.load()]+1;
+        }
+        return true;
     }();
     (void)boot;
     return seat() != 0;
@@ -2305,7 +2323,7 @@ void resetPickups() {
     resetChat();
     upcoming=0;entryMap={};clearStart();nextState=participants=0; lastSelect={}; missionFailed=false; dockFlags=0;
     clearBackup();
-    board={}; localDeaths=0; scoreHeld=false;
+    board={}; localDeaths=0; scoreHeld=false; localScoreFallen=false;
     std::fill_n(localKills,4,0u);
     for(auto& entry:loot) entry={};
     for(auto& l:links) if(l) l->clearStats();
@@ -2323,7 +2341,11 @@ void resetPickups() {
     rockets={};
     areaId=0; owner=1; areaMask=15;
     motion={}; cast={}; encounters={};
-    for(auto& l:links) if(l) {l->incomingEncounters={};l->encounterAt={};}
+    for(auto& l:links) if(l) {
+        l->incomingEncounters={};l->encounterAt={};
+        l->area=l->peerUnit=0;l->assigned=1;l->group=15;
+        l->reportedOwner=false;
+    }
     for(auto& b:bones) b={};
     for(auto& p:roster) p={};
     for(auto& v:motionView) v={};
@@ -2568,8 +2590,17 @@ void reportDeath(Death d) {
 // physics until the controller has a matching drop for this exact wave.
 void holdScores(bool held) { scoreHeld=held; }
 bool showingScores() { return scoreHeld.load() && inMission(); }
-Board scores() {
+Board scores(unsigned* fallenMask) {
     std::lock_guard lock(gate);
+    // The board is sent over the wire. Read deaths from the live poses
+    // separately so a joiner waiting in orbit isn't marked as dead.
+    if(fallenMask) {
+        *fallenMask=0;
+        for(int i=0;i<4;i++){
+            bool dead=i+1==slot ? localScoreFallen : (roster[i].equipped&Fallen)!=0;
+            if(dead && (i+1==slot || (board.mask&(1u<<i)))) *fallenMask|=1u<<i;
+        }
+    }
     auto result=board;
     if(slot>=1 && slot<=4) result.seats[slot-1].respawnsUsed=used.load();
     return result;
@@ -3121,6 +3152,12 @@ static void pump(const Pose &sample, Clock::time_point now) {
         for(int i=0;i<3;i++) {
             auto& l=*links[i];
             l.peerSeat=i+2;
+            // An early guest is not a remote streaming area. Wait until
+            // P1 is in this mission before delegating enemy simulation.
+            if(!areaId || !l.area || (l.area>>8)!=(areaId>>8)){
+                l.group=l.assigned=0;
+                continue;
+            }
             l.group=l.area==areaId?1:0;
             unsigned controller=l.group;
             for(int j=0;j<3;j++) {
@@ -3738,6 +3775,7 @@ void update(const Pose &local, const float *view, const float *proj) {
         sample.equipped|=Fallen;
         sample.trigger=Down;
     }
+    localScoreFallen=(sample.equipped&Fallen)!=0;
     if(weaponReload && !spectating()) sample.equipped|=Reloading;
     sample.shots = shots;
     sample.magazine = (magazine&0x3fffffffu) | (local.magazine&0xc0000000u);

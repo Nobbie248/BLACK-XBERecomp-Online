@@ -166,14 +166,18 @@ static void DrawLink(X86Context& ctx,uint32_t font,const View& view,float mid,ap
         return;
     }
     if(hud.mode==Mode::None && coop::showingScores()) {
-        auto board=coop::scores();
+        unsigned fallen=0;
+        auto board=coop::scores(&fallen);
+        constexpr float respawnX=92;
+        constexpr Tint red{1.f,.17f,.13f};
+        const unsigned limit=coop::respawnLimit();
         strip(-211,145,450,212,28,black);
         strip(-211,145,450,2,0,gold);
         text("CO-OP", -190,155,20,white);
         text("SQUAD", -190,187,14,gold);
         text("KILLS", -34,187,12,gold,1);
         text("DEATHS", 30,187,12,gold,1);
-        text("LEFT", 96,187,12,gold,1);
+        text("RESPAWNS",respawnX,187,12,gold,.5f);
         text("PING", 185,187,12,gold,1);
         strip(-191,207,379,1,0,grey);
         for(int i=0;i<4;i++) {
@@ -182,20 +186,18 @@ static void DrawLink(X86Context& ctx,uint32_t font,const View& view,float mid,ap
             bool online=board.mask&(1u<<i) || i+1==coop::seat();
             auto ink=i+1==coop::seat()?gold:online?white:grey;
             std::snprintf(line,sizeof line,"%s%s",coop::playerName(i+1).c_str(),!online?"   OFFLINE":i==0?"   HOST":i+1==coop::seat()?"   YOU":"");
-            text(line,-190,y,12,ink);
+            text(line,-190,y,12,(fallen&(1u<<i))?red:ink);
             auto row=board.seats[i];
             std::snprintf(line,sizeof line,"%u",row.kills); text(line,-34,y,14,ink,1);
             std::snprintf(line,sizeof line,"%u",row.deaths); text(line,30,y,14,ink,1);
-            unsigned limit=coop::respawnLimit();
             if(!online || !limit) std::snprintf(line,sizeof line,"%s",online?"INF":"-");
             else std::snprintf(line,sizeof line,"%u",limit-std::min(limit,row.respawnsUsed));
-            text(line,96,y,14,ink,1);
+            text(line,respawnX,y,14,ink,.5f);
             if(online && (i==0 || row.ping)) std::snprintf(line,sizeof line,"%u MS",row.ping);
             else std::snprintf(line,sizeof line,"-");
             text(line,185,y,15,ink,1);
         }
         strip(-191,322,379,1,0,grey);
-        text(coop::respawnLimit()?"LEFT = RESPAWNS REMAINING":"UNLIMITED RESPAWNS",0,330,12,gold,.5f);
         return;
     }
     if(hud.mode==Mode::Restored || hud.mode==Mode::Hidden) {
@@ -384,15 +386,6 @@ void DrawOverlay(X86Context& ctx, uint8_t*) {
                 const char* heading="SECONDARY OBJECTIVE";
                 DrawText(ctx,font,view,heading,(output_width-TextWidth(font,heading))*.5f,340,true,kSize,{.46f,.78f,.51f});
                 DrawText(ctx,font,view,pickup,(output_width-TextWidth(font,pickup))*.5f,360,true);
-            }
-            auto chat=coop::chatView();
-            for(int i=0;i<4;i++) if(chat.lines[i][0])
-                DrawText(ctx,font,view,chat.lines[i],18,310+i*17,true,13,chat.healed[i]?Tint{.32f,.94f,.42f}:chat.down[i]?Tint{1.f,.18f,.14f}:Tint{.97f,.97f,.91f});
-            if(chat.editing) {
-                char line[32];
-                std::snprintf(line,sizeof line,"> %.27s_",chat.draft);
-                DrawText(ctx,font,view,line,18,384,true,15,{1,.83f,.35f});
-                DrawText(ctx,font,view,"ENTER SEND   ESC CANCEL",18,405,true,11);
             }
         }
         bool heal=coop::healPrompt() && coop::inMission() && !coop::spectating() && !coop::typing() && !app::MenuOpen();

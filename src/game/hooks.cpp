@@ -617,13 +617,50 @@ static unsigned restoreUnit,advanceUnit,activateNeighbor;
 // Asylum's entrance scripts retire the stairs as the door shuts. Keep
 // both halves resident until the local player is well inside the arena.
 static unsigned heldStairs;
+// Keep scripted requests distinct from the two resident slots. A one-shot
+// activation for 6 can arrive while the stair hold still has 4 and 5.
+static unsigned asylumActivate,asylumAdvance;
+static bool AsylumPassage(uint32_t world,unsigned target){
+    if(!world || !coop::useAlly() || G<uint8_t>(world+0x5aec)!=4 ||
+       coop::spectating() || coop::pendingJoin().mission || R32(world+0x5ae0)!=28) return false;
+    auto current=R32(world+0x5af0),map=R32(world+0x5af4);
+    return map && current>=4 && current<=7 && target>current && target<=current+2 &&
+           target<=G<uint8_t>(map+0x11);
+}
+X86_EXTERN_FUNC(__imp__sub_001C7620);
+X86_FUNC(sub_001C7620){
+    auto world=R32(kWorld),target=ctx.ecx+1;
+    // Only script calls. The spectator and recovery paths poll independently.
+    auto caller=R32(ctx.esp);
+    if((caller==0x1c8c00 || caller==0x1c9496) && ctx.esi==world && AsylumPassage(world,target)){
+        auto slot=world+((target&1)?0x49d0:0x5250);
+        if(R32(world+0x5ae8) || R32(world+0x5af0)+1!=target ||
+           R32(slot)!=28 || R32(slot+4)!=target || R32(slot+8)!=target){
+            asylumActivate=std::max(asylumActivate,target);
+            combatLog("asylum queued activation %u\n",target);
+            ctx.eax=(ctx.eax&~255u)|1; ctx.esp+=4;
+            return;
+        }
+    }
+    __imp__sub_001C7620(ctx,base);
+}
 X86_EXTERN_FUNC(__imp__sub_001B73B0);
 X86_FUNC(sub_001B73B0){
     auto world=R32(kWorld);
     if(world && ctx.ecx==world && coop::useAlly() && G<uint8_t>(world+0x5aec)==4 &&
        !coop::spectating() && !coop::pendingJoin().mission && !advanceUnit && !restoreUnit){
         auto current=R32(world+0x5af0);
-        if((current==4 || current==6) && R32(ctx.esp+4)==current+1){
+        auto target=R32(ctx.esp+4);
+        auto next=world+((target&1)?0x49d0:0x5250);
+        if(AsylumPassage(world,target) && (target>current+1 || R32(world+0x5ae8) ||
+           ((current==5 || current==7) && (R32(next)!=28 || R32(next+4)!=target ||
+             R32(next+8)!=target || !G<uint8_t>(next+0x38))))){
+            asylumAdvance=std::max(asylumAdvance,target);
+            combatLog("asylum queued advance %u\n",target);
+            ctx.esp+=8;
+            return;
+        }
+        if((current==4 || current==6) && target==current+1){
             if(!heldStairs) combatLog("asylum retaining stairs %u\n",current);
             heldStairs=current;
             ctx.esp+=8;
@@ -1180,17 +1217,25 @@ void CoopLife(X86Context ctx,coop::Pose& pose) {
             auto current=R32(world+0x5af0);
             auto next=(current&1)?world+0x5250:odd;
             bool active=R32(next+8)==current+1 && G<uint8_t>(next+0x38);
-            coop::streamingArea(area,(current&255u)|(active?256u:0u));
+            auto stream=(current&255u)|(active?256u:0u);
+            if(combatTrace && std::getenv("BLACK_TEST_ASYLUM") && std::getenv("BLACK_TEST_PAD")){
+                static unsigned lastStream=0;
+                if(lastStream!=stream) combatLog("asylum current %u neighbor %u active %d\n",current,R32(next+8),int(active));
+                lastStream=stream;
+            }
+            coop::streamingArea(area,stream);
             static unsigned lastArea=0;
             static int lastOwner=-1;
             int owner=coop::enemyOwner();
             if(area!=lastArea || owner!=lastOwner) {
                 combatLog("area %x controller P%d local P%d\n",area,owner,coop::seat());
                 ResetAreaEvents();
-                if(owner==coop::seat() && area==lastArea) {
+                // A surviving actor in the shared streaming unit needs its
+                // authorization republished when either slot rotates.
+                if(owner==coop::seat()) {
                     for(unsigned j=0;j<coop::EnemyCount;j++) {
                         auto& e=mission[j];
-                        if(!e.node || e.killed || !TrackedEnemy(e.actor) || R32(e.actor+0x384)) continue;
+                        if(!e.node || e.killed || TrackedEnemy(e.actor)!=&e || R32(e.actor+0x384)) continue;
                         coop::authorize(j,{e.node,e.spawn,e.wave,e.spawnHigh});
                     }
                 }
@@ -2320,13 +2365,28 @@ static void ApplyProps(X86Context ctx) {
         auto current=R32(world+0x5af0);
         float x=G<float>(Player()+0x100);
         if(heldStairs && current!=heldStairs) heldStairs=0;
-        if(heldStairs && x<(current==4 ? -344.f : -407.f)){
-            combatLog("asylum advancing past stairs %u at %.1f\n",current,x);
+        auto adjacent=world+((current&1)?0x5250:0x49d0);
+        bool ready=R32(adjacent)==28 && R32(adjacent+4)==current+1 && R32(adjacent+8)==current+1;
+        bool active=ready && G<uint8_t>(adjacent+0x38);
+        if(current>=asylumAdvance) asylumAdvance=0;
+        if(current>=asylumActivate || (asylumActivate==current+1 && active)) asylumActivate=0;
+        bool stairs=current==4 || current==6;
+        bool pastDoor=stairs && (heldStairs || active) && x<(current==4 ? -336.f : -407.f);
+        if(asylumAdvance || asylumActivate>current+1 || pastDoor){
+            // Do not let the stair hold swallow the next room's trigger.
+            combatLog("asylum advance %u at %.1f\n",current+1,x);
             advanceUnit=current+1;
             heldStairs=0;
-        }else if((current==5 && x>-333.f) || (current==7 && x>-396.f)){
+        }else if(asylumActivate==current+1 && ready){
+            auto call=ctx;call.esi=world;call.ecx=current;
+            CallGuest(call,0x1c7620,{});
+            combatLog("asylum replay activation %u\n",current+1);
+        }else if(!asylumActivate && !active && ready &&
+                 ((current==5 && x>-333.f && std::abs(G<float>(Player()+0x108)+12.f)<4.f &&
+                   std::abs(G<float>(Player()+0x104)-11.65f)<3.f) || (current==7 && x>-396.f))){
+            // Only backtrack at the entrance. Crossing its X coordinate
+            // elsewhere in the arena must never evict the exit corridor.
             restoreUnit=current-1;
-            // The one-shot trigger has already fired on this approach.
             heldStairs=restoreUnit;
         }
     }
@@ -4084,6 +4144,7 @@ static void ResetCoopAttempt() {
     auto join=coop::pendingJoin();
     attempt=join.mission ? join.attempt : attempt+1;
     waitingForTerrain=false;
+    asylumActivate=asylumAdvance=0;
     heldStairs=activateNeighbor=advanceUnit=restoreUnit=townTarget=townSeat=0;
     joinReady=joinTunnel=joinTown=false;
     coop::resetPickups();

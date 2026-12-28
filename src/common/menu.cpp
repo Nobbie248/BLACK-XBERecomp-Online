@@ -1086,6 +1086,36 @@ static LinkHud UpdateReconnect(const coop::Lobby& lobby) {
             lobby.room,lobby.offlineSeconds,lobby.probes,hover};
 }
 
+// The native HUD alphabet folds lowercase into capitals. Draw only chat
+// with the panel renderer, in output pixels, above the gameplay HUD.
+static void DrawSquadChat(ImVec2 screen) {
+    if (!coop::seat() || !coop::inMission() || coop::pausePage() || coop::showingScores() ||
+        MenuOpen() || screen.x<=0 || screen.y<=0) return;
+    auto chat=coop::chatView();
+    if (!chat.editing && !chat.lines[3][0]) return;
+    auto* draw=ImGui::GetForegroundDrawList();
+    auto* font=ImGui::GetFont();
+    float size=std::max(12.f,std::round(screen.y/54.f));
+    float x=std::round(screen.x*.03f), width=screen.x-2*x;
+    auto line=[&](const char* text,float y,ImU32 color){
+        draw->AddText(font,size,{x+1,y+1},IM_COL32(0,0,0,240),text,nullptr,width);
+        draw->AddText(font,size,{x,y},color,text,nullptr,width);
+    };
+    const float base=std::round(screen.y*.79f);
+    float y=base;
+    for(int i=3;i>=0;i--) if(chat.lines[i][0]){
+        y-=font->CalcTextSizeA(size,screen.x*100,width,chat.lines[i]).y+3;
+        line(chat.lines[i],y,chat.healed[i]?IM_COL32(82,240,107,255):
+             chat.down[i]?IM_COL32(255,65,55,255):IM_COL32(247,247,233,255));
+    }
+    if(chat.editing){
+        auto prompt=std::string("> ")+chat.draft+"_";
+        line(prompt.c_str(),base+3,IM_COL32(255,212,89,255));
+        line("Enter to send   Esc to cancel",base+8+font->CalcTextSizeA(size,screen.x*100,width,prompt.c_str()).y,
+             IM_COL32(220,220,215,255));
+    }
+}
+
 void DrawUi(double fps) {
     game::g_fps = float(fps);
     ImGuiIO& io = ImGui::GetIO();
@@ -1101,6 +1131,7 @@ void DrawUi(double fps) {
         linkHud=notice;
     }
     if(reconnectPanel.load()) return;
+    DrawSquadChat(io.DisplaySize);
     if (MenuOpen()) {
         PollCapture();
         DrawPanel();
