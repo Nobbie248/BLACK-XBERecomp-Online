@@ -528,12 +528,12 @@ static std::unordered_set<uint64_t> publishedActions;
 // Consume the replay at the first new script table, before any old
 // completed goals or destruction can be merged back into the new run.
 static void ResetCoopAttempt();
-static bool finalReplay=false;
-void coop::armFinalReplay() { finalReplay=true; }
+static int replayMap=-1;
+void coop::armReplay(unsigned map) { replayMap=int(map); }
 X86_EXTERN_FUNC(__imp__sub_001BA840);
 X86_FUNC(sub_001BA840) {
     auto manager=R32(ctx.esp+4),list=R32(ctx.esp+8),count=R32(ctx.esp+12);
-    if(finalReplay && coop::enabled() && R32(kWorld) && G<uint8_t>(R32(kWorld)+0x5aec)==8)
+    if(replayMap>=0 && coop::enabled() && R32(kWorld) && G<uint8_t>(R32(kWorld)+0x5aec)==replayMap)
         ResetCoopAttempt();
     __imp__sub_001BA840(ctx,base);
     actionCount=0;
@@ -1220,7 +1220,7 @@ void CoopLife(X86Context ctx,coop::Pose& pose) {
         auto odd=world+0x49d0;
         auto unit=R32(odd+8);
         if(R32(odd)==28 && unit>0 && unit<=255 && (unit&1) && R32(odd+4)==unit) {
-            unsigned area=(G<uint8_t>(world+0x5aec)<<8)|unit;
+            unsigned resident=(G<uint8_t>(world+0x5aec)<<8)|unit;
             auto current=R32(world+0x5af0);
             auto next=(current&1)?world+0x5250:odd;
             bool active=R32(next+8)==current+1 && G<uint8_t>(next+0x38);
@@ -1230,7 +1230,7 @@ void CoopLife(X86Context ctx,coop::Pose& pose) {
                 if(lastStream!=stream) combatLog("asylum current %u neighbor %u active %d\n",current,R32(next+8),int(active));
                 lastStream=stream;
             }
-            coop::streamingArea(area,stream);
+            auto area=coop::streamingArea(resident,stream);
             static unsigned lastArea=0;
             static int lastOwner=-1;
             int owner=coop::enemyOwner();
@@ -3936,15 +3936,24 @@ static bool MissingWave(const coop::Encounter& item) {
     return true;
 }
 static uint32_t EncounterSpawn(uint32_t def,uint32_t overrideId) {
-    return overrideId?overrideId:R32(R32(def+4)+0x20);
+    auto spawn=overrideId?overrideId:R32(R32(def+4)+0x20);
+    return coop::soldierKey(spawn,R32(def+8));
 }
 X86_EXTERN_FUNC(__imp__sub_001B2BC0);
 X86_FUNC(sub_001B2BC0) {
     auto sp=ctx.esp,d=R32(sp+8);
-    if(!coop::useAlly() || !d || R32(d)<3 || R32(d)>9)
+    if(!coop::useAlly() || !d || R32(d)>9)
         return __imp__sub_001B2BC0(ctx,base);
-    auto node=R32(d+8),spawn=EncounterSpawn(d,R32(sp+16));
     auto previous=encounterNode;
+    if(R32(d)<3) {
+        // Asylum and Dockyard have anonymous allies. Pass their node
+        // through to the factory without applying the enemy spawn gates.
+        encounterNode=R32(d+8);
+        __imp__sub_001B2BC0(ctx,base);
+        encounterNode=previous;
+        return;
+    }
+    auto node=R32(d+8),spawn=EncounterSpawn(d,R32(sp+16));
     auto prior=permit;
     if(!coop::controlsEnemies()) {
         coop::Encounter e{};
@@ -4117,7 +4126,7 @@ X86_FUNC(sub_001C2420) {
     ResetCoopAttempt();
 }
 static void ResetCoopAttempt() {
-    finalReplay=false;
+    replayMap=-1;
     openingAction=0;
     joinGoals={};
     lateOpening=coop::seat()>1 && coop::pendingJoin().late;
@@ -4911,13 +4920,14 @@ X86_FUNC(sub_001B3070) {
                 std::fclose(file);
             }
         }
-        auto history=coop::waveProgress(node,spawn);
+        unsigned sharedNext=0;
+        auto history=coop::waveProgress(node,spawn,&sharedNext);
+        auto& next=spawnCounts[spawn];
+        next=std::max(next,sharedNext);
         auto& applied=appliedWaves[WaveId(node,spawn)];
         if(history.next>applied){
             // Reconcile once on takeover. Afterwards the native script can
             // legitimately re-arm the same node for a later objective.
-            auto& next=spawnCounts[spawn];
-            next=std::max(next,history.next);
             if(history.remaining!=0xffffffffu && R32(a+0x2c)>history.remaining)
                 W32(a+0x2c,history.remaining);
             applied=history.next;
@@ -5064,6 +5074,7 @@ X86_FUNC(sub_001AF880) {
         if(failedMission) return;
         auto key=R32(sp+12);
         if(!key) key=R32(sp+16);
+        key=coop::soldierKey(key,encounterNode);
         for(auto& a:allies) if(a.key==key) a={};
         for(auto& a:allies) if(key && (!a.actor || a.serial!=R32(a.actor+0x374) || R32(a.actor+0x384))) {
             a={actor,R32(actor+0x374),key,{}};
@@ -5075,7 +5086,7 @@ X86_FUNC(sub_001AF880) {
        SoldierData(copy.ecx,16) && R32(copy.ecx+4)==R32(sp+20))
         stageAllyTemplate=SaveSoldierTemplate(copy.ecx,true);
     if (R32(sp)==0x1b26a5 || (R32(sp)==0x1b2615 && R32(actor+0x39c)==1 && R32(sp+12))) {
-        auto spawn=R32(sp+12);
+        auto spawn=coop::soldierKey(R32(sp+12),encounterNode);
         auto& nextWave=spawnCounts[spawn];
         auto wave=permit.node && permit.spawn==spawn ? permit.wave : nextWave;
         nextWave=std::max(nextWave,wave+1);

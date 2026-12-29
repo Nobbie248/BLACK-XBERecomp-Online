@@ -345,9 +345,11 @@ static uint32_t clientKey(unsigned room) {
 }
 constexpr uint32_t HealNotice=0x4845414c; // local display only
 constexpr uint32_t DownNotice=0x444f574e;
+constexpr uint32_t SquadText=0x43484154;
 struct ChatPacket {
     uint32_t magic,room,sequence,level,attempt,source,identity;
     char text[ChatLimit+1];
+    char name[12]; // A lobby has no soldier pose to supply the sender's name.
 };
 struct ChatEntry { ChatPacket msg; Clock::time_point at; };
 static ChatEntry chat[4]{};
@@ -358,11 +360,11 @@ static Clock::time_point chatActivity;
 struct PickupNotice { unsigned flags,done,total; };
 static std::deque<PickupNotice> notices;
 static Clock::time_point noticeUntil;
-static void resetChat(){
+static void resetChat(bool sameRoom=false){
     notices.clear();
     noticeUntil={};
     ending=false;
-    for(auto& e:chat) e={};
+    for(auto& e:chat) if(!sameRoom || e.msg.magic!=SquadText) e={};
     editing=false; draft[0]=0; setPausePage(false);
 }
 static bool chatChar(unsigned char c){return c>=32 && c<=126 && c!='%';}
@@ -404,7 +406,7 @@ struct FollowerPacket {
 static_assert(sizeof(FollowerPacket)<sizeof(Packet));
 struct FollowerFrame { FollowerPacket packet{}; Clock::time_point at{}; };
 static FollowerFrame followers[12];
-enum : unsigned { AtSelect=1, AllHere=2, InitialSelect=4, Commit=8, Failed=16, Between=32 };
+enum : unsigned { AtSelect=1, AllHere=2, InitialSelect=4, Commit=8, Failed=16, Between=32, ReturnLobby=64 };
 static unsigned nextState,participants;
 // The host announces the next campaign index during results/save. A new
 // guest echoes only the previous mission identity during the map handshake.
@@ -646,13 +648,22 @@ struct Page {
 static_assert(sizeof(Page)<=sizeof(Packet::scratch));
 static std::vector<WaveProgress> journal,authored;
 static std::unordered_map<uint64_t,WaveProgress> latest;
+// Several script nodes can use the same soldier. Its network identity
+// uses the spawn and wave, while each node has its own remaining count.
+static std::unordered_map<unsigned,unsigned> nextBySpawn;
 static uint64_t key(unsigned node,unsigned spawn){return uint64_t(node)<<32|spawn;}
-static void reset(){journal.clear();authored.clear();latest.clear();}
+static void reset(){journal.clear();authored.clear();latest.clear();nextBySpawn.clear();}
+static unsigned nextWave(unsigned spawn){
+    auto it=nextBySpawn.find(spawn);
+    return it==nextBySpawn.end()?0u:it->second;
+}
 static void add(WaveProgress w,bool local){
     if(!w.node || !w.spawn || !w.next || w.next>1000000 || journal.size()>=Limit) return;
     auto& prior=latest[key(w.node,w.spawn)];
     if(prior.next>=w.next) return;
     prior=w;
+    auto& next=nextBySpawn[w.spawn];
+    next=std::max(next,w.next);
     journal.push_back(w);
     if(local) authored.push_back(w);
 }
@@ -864,7 +875,7 @@ struct Link {
     }
     uint32_t standbyDead[24]{};
     Clock::time_point nextChat{};
-    uint32_t chatSeen[4]{},chatIdentity[4]{};
+    uint32_t chatSeen[4]{},chatIdentity[4]{},helloIdentity=0;
     unsigned deathArea=0;
     bool reportedOwner=false;
     unsigned area=0,peerUnit=0,assigned=1,group=15,peerSeat=0;
@@ -929,6 +940,7 @@ struct Link {
     uint32_t stamps[4]{};
     uint32_t members = 1;
     uint32_t localReady=0, peerReady=0, peerPage=0;
+    bool leftBriefing=false;
     Clock::time_point last{}, next{};
     bool discover=false,wasPlaying=false;
     unsigned probes=0;
@@ -1027,14 +1039,6 @@ struct Link {
                     DropPacket page{0x57444c42,room,out.sequence,progress.level,progress.attempt,r.drop};
                     transmit(&page,sizeof(page));
                     break;
-                }
-            }
-            if(progress.level && now>=nextChat && now-chatActivity<std::chrono::milliseconds(1200)) {
-                nextChat=now+std::chrono::milliseconds(140);
-                for(auto& e:chat) if(e.msg.magic!=HealNotice && e.msg.magic!=AdminNotice && e.msg.sequence && now-e.at<std::chrono::milliseconds(1200) &&
-                   (hosting ? e.msg.source!=peerSeat : e.msg.source==unsigned(slot.load()))) {
-                    auto m=e.msg; m.room=room;
-                    transmit(&m,sizeof(m));
                 }
             }
             if(hosting && peerSeat>=2 && peerSeat<=4 && progress.level &&
@@ -1182,6 +1186,20 @@ struct Link {
             next = now - next >= period ? now + period : next + period;
         }
         bool lost=playing && reconnecting(now);
+        // Text belongs to the room. The two endpoints can be on different
+        // pages, or one can still be saving while the other is in the lobby.
+        if(!searching && (playing || connected(now)) && now>=nextChat &&
+           now-chatActivity<std::chrono::milliseconds(1200)) {
+            nextChat=now+std::chrono::milliseconds(140);
+            for(auto& e:chat) {
+                auto m=e.msg;
+                if(m.magic!=SquadText && !(m.magic==DownNotice && playing && progress.level)) continue;
+                if(!m.sequence || now-e.at>=std::chrono::milliseconds(1200) ||
+                   (hosting ? m.source==peerSeat : m.source!=unsigned(slot.load()))) continue;
+                m.room=room;
+                transmit(&m,sizeof(m));
+            }
+        }
         if ((!searching || !hosting) && now >= heartbeat && (!playing || upcoming || searching || lost || (!hosting && !active(now)))) {
             Packet hello{0x354e4c42, room, 0, {}};
             hello.stamps[0]=coopbuild::id;
@@ -1370,14 +1388,15 @@ struct Link {
                    int32_t(msg.sequence-dest->packet.sequence)>0) *dest={msg,now};
                 continue;
             }
-            if(n==sizeof(ChatPacket) && (in.magic==0x43484154 || in.magic==DownNotice)) {
-                if(searching || in.room!=room || from.sin_port!=peer.sin_port ||
-                   from.sin_addr.s_addr!=peer.sin_addr.s_addr || !active(now)) continue;
+            if(n==sizeof(ChatPacket) && (in.magic==SquadText || in.magic==DownNotice)) {
+                if(!known || in.room!=room || (!active(now) && !connected(now))) continue;
                 ChatPacket m{};
                 std::memcpy(&m,&in,sizeof(m));
-                if(!progress.level || m.level!=progress.level || m.attempt!=progress.attempt ||
-                   m.source<1 || m.source>4 || m.source==unsigned(slot.load()) || !m.identity ||
-                   (hosting && (m.source!=peerSeat || m.identity!=incarnation(remote)))) continue;
+                if(m.magic==DownNotice && (!active(now) || !progress.level ||
+                   m.level!=progress.level || m.attempt!=progress.attempt)) continue;
+                auto sender=active(now)?incarnation(remote):helloIdentity;
+                if(m.source<1 || m.source>4 || m.source==unsigned(slot.load()) || !m.identity ||
+                   (hosting && (m.source!=peerSeat || m.identity!=sender))) continue;
                 if(hosting && m.magic==DownNotice) {
                     auto name=cleanName(remote.name);
                     if(name.empty()) name="P"+std::to_string(m.source);
@@ -1554,6 +1573,7 @@ struct Link {
                 continue;
             if (in.magic == 0x354e4c42 && !in.sequence) {
                 if(in.stamps[0]!=coopbuild::id) continue;
+                if(hosting) helloIdentity=in.stamps[2];
                 if(hosting && !live) client=in.stamps[3];
                 if (searching) {
                     peer = from;
@@ -1662,7 +1682,7 @@ struct Link {
            now-seen>std::chrono::seconds(5)) {
             searching=true;
             peer.sin_addr.s_addr=INADDR_BROADCAST;
-            peerReady=0;compactPeer=false;
+            peerReady=helloIdentity=0;compactPeer=false;
             live=false;
             campaignAt={};
             heartbeat={};
@@ -1760,7 +1780,11 @@ ChatView chatView(){
         if(msg.magic==AdminNotice) std::snprintf(v.lines[i],sizeof v.lines[i],"%s",msg.text);
         else if(v.healed[i]) std::snprintf(v.lines[i],sizeof v.lines[i],"%.12s healed you",msg.text);
         else if(v.down[i]) std::snprintf(v.lines[i],sizeof v.lines[i],"%.12s down",msg.text);
-        else std::snprintf(v.lines[i],sizeof v.lines[i],"%s  %s",label(msg.source).c_str(),msg.text);
+        else {
+            auto name=cleanName(msg.name);
+            if(name.empty()) name="P"+std::to_string(msg.source);
+            std::snprintf(v.lines[i],sizeof v.lines[i],"%s  %s",name.c_str(),msg.text);
+        }
     }
     return v;
 }
@@ -1771,9 +1795,10 @@ void chatKey(int key){
     if(!editing){if(key=='Y'){draft[0]=0;editing=true;}return;}
     auto n=std::strlen(draft);
     if(key==13 || key==27){
-        if(key==13 && n && progress.level && !moderationCommand(draft)) {
-            ChatPacket m{0x43484154,0,++chatSeq,progress.level,progress.attempt,unsigned(slot.load()),session};
+        if(key==13 && n && !moderationCommand(draft)) {
+            ChatPacket m{SquadText,0,++chatSeq,0,0,unsigned(slot.load()),session};
             std::memcpy(m.text,draft,n);
+            std::memcpy(m.name,myName.data(),std::min(myName.size(),sizeof m.name));
             appendChat(m,Clock::now());
         }
         draft[0]=0;editing=false;
@@ -1791,15 +1816,23 @@ void chooseMission(int delta){
     for(auto& l:links) if(l && (l->localReady&32)) return;
     choice=(int(choice.load())+delta+8)%8;
 }
-void announceNextMission(unsigned map){
+void beginResults(unsigned mission,bool passed){
     std::lock_guard lock(gate);
-    if(slot!=1 || !map || map>=8) return;
-    upcoming=map+1;
-    choice=map;
+    if(!slot || mission>=8) return;
+    // Retire the previous launch before anyone can acknowledge another one.
+    // Keep the attempt identity while teammates finish their own save prompts.
+    clearStart();
+    nextState=upcoming=0;
+    entryMap={};
     for(auto& l:links) if(l){
-        l->localReady=0;
+        l->localReady=l->peerReady=0;
         l->heartbeat=l->nextCampaign={};
     }
+    if(slot!=1) return;
+    unsigned map=passed?resultsBriefing(mission):mission;
+    if(passed) upcoming=map+1;
+    else nextState=ReturnLobby;
+    choice=map;
 #ifdef BLACK_ONLINE
     if(online::active()) online::updateLobby(map,respawnLimit(),friendlyFire(),silverWeapons());
 #endif
@@ -1953,10 +1986,27 @@ void Link::routeEnemy(Packet packet,int bytes,Clock::time_point now) {
        dest->area==area && dest->assigned==assigned && (!request || dest->peerSeat==assigned))
         dest->transmit(&packet,bytes);
 }
-void streamingArea(unsigned area,unsigned stream) {
+// In a connecting corridor the next odd unit can finish loading long
+// before its activation trigger. Stay with the previous controller until
+// that trigger fires so its live authorizations survive the prefetch.
+static unsigned simulationArea(unsigned resident,unsigned stream) {
+    const unsigned unit=stream&255u;
+    if(unit>=2 && !(unit&1) && unit+1==(resident&255u) && !(stream&256u))
+        return resident-2;
+    return resident;
+}
+// The spectator and late-join loaders need the actual resident pair.
+static unsigned terrainSnapshot(unsigned area,unsigned stream) {
+    const unsigned unit=stream&255u;
+    if(area && unit>=2 && !(unit&1) && unit==(area&255u)+1 && !(stream&256u))
+        area+=2;
+    return area|(stream<<16);
+}
+unsigned streamingArea(unsigned resident,unsigned stream) {
     std::lock_guard lock(gate);
+    const auto area=simulationArea(resident,stream);
     streamState=stream;
-    if(!slot || area==areaId || area>65535) return;
+    if(!slot || area==areaId || area>65535) return areaId;
     std::memset(audit::living,0,sizeof(audit::living));
     // Native spawners can run before the first camera sample. Keep the
     // host's opening authorizations through that first area registration.
@@ -1973,6 +2023,7 @@ void streamingArea(unsigned area,unsigned stream) {
     for(auto& e:outgoing.enemies) e={};
     for(auto& b:bones) b={};
     for(auto& t:requestTimes) t={};
+    return area;
 }
 void Link::forward(Packet packet,int bytes,Clock::time_point now) {
     unsigned channel=bytes==sizeof(Packet)?0:bytes==sizeof(BlastPacket)?1:2;
@@ -2320,7 +2371,7 @@ bool receiveFollower(uint32_t key,Follower& state) {
 void resetPickups() {
     std::lock_guard lock(gate);
     retryApplied=false;
-    resetChat();
+    resetChat(true);
     upcoming=0;entryMap={};clearStart();nextState=participants=0; lastSelect={}; missionFailed=false; dockFlags=0;
     clearBackup();
     board={}; localDeaths=0; scoreHeld=false; localScoreFallen=false;
@@ -2517,8 +2568,9 @@ void recordWave(WaveProgress wave){
     std::lock_guard lock(gate);
     if(controlsEnemies()) waves::add(wave,true);
 }
-WaveProgress waveProgress(uint32_t node,uint32_t spawn){
+WaveProgress waveProgress(uint32_t node,uint32_t spawn,unsigned* nextWave){
     std::lock_guard lock(gate);
+    if(nextWave) *nextWave=waves::nextWave(spawn);
     auto it=waves::latest.find(waves::key(node,spawn));
     return it==waves::latest.end()?WaveProgress{}:it->second;
 }
@@ -2531,6 +2583,9 @@ void requestEncounter(Encounter value) {
     if(!slot || controlsEnemies()) return;
     auto it=waves::latest.find(waves::key(value.node,value.spawn));
     if(it!=waves::latest.end() && value.wave<it->second.next) return;
+    // A late client may never have instantiated an earlier node's soldier.
+    // Reject stale repeats above before matching a new node to the owner.
+    value.wave=std::max(value.wave,waves::nextWave(value.spawn));
     unsigned pick=0;
     for(unsigned i=0;i<EnemyCount;i++) {
         if(encounters.entries[i].node==value.node) {pick=i;break;}
@@ -3360,10 +3415,43 @@ static unsigned lobbyMembers() {
 }
 // The initial briefing has no campaign progress yet. Later briefings
 // also match the completed objective table and attempt. Only P1 commits.
-StartState nextLobby(bool open,bool start,unsigned map,bool initial) {
+StartState nextLobby(bool open,bool start,unsigned map,bool initial,bool back) {
     std::lock_guard lock(gate);
     if(!slot || !links[0]) return StartState::Waiting;
     auto now=Clock::now();
+    // Repeat the return until the host starts a fresh lobby handshake.
+    // A delayed return from a previous attempt must never cancel a new map.
+    if(slot>1 || nextState==ReturnLobby) {
+        auto& host=*links[0];
+        const auto& p=host.campaign;
+        // Initial briefings have no attempt yet. The title heartbeat must
+        // also withdraw its start request before we accept a cancellation.
+        bool same=initial ? (host.connected(now) && host.peerReady==16) :
+            (progress.level && progress.attempt && p.progress.level==progress.level &&
+             p.progress.attempt==progress.attempt);
+        if(nextState==ReturnLobby || (p.next==ReturnLobby && !p.mission &&
+           now-host.campaignAt<std::chrono::seconds(2) && same)) {
+            nextState=ReturnLobby;
+            pump({},now);
+            return StartState::ReturnLobby;
+        }
+    }
+    // A committed launch cannot be withdrawn halfway through its acknowledgements.
+    if(back && !(nextState&Commit) && !awaitingSeats) {
+        queued=-1;
+        upcoming=0;
+        entryMap={};
+        clearStart();
+        nextState=ReturnLobby;
+        for(auto& l:links) if(l) {
+            l->leftBriefing=slot>1;
+            l->localReady=0;
+            if(slot==1) l->peerReady=0;
+            l->heartbeat=l->nextCampaign={};
+        }
+        pump({},now);
+        return StartState::ReturnLobby;
+    }
     // Remain connected while slower peers are still saving their profiles.
     if(!open && !nextState) {
         if(!initial && now-links[0]->frame>std::chrono::milliseconds(50)) pump({},now);
@@ -3501,6 +3589,8 @@ StartState titleLobby(bool open,bool start) {
             set(*links[i],ready | (launch && (present&(1u<<i))?request:0));
         if(launch && allReady && allAck) {
             participants=present;
+            // Don't advertise the previous attempt as an initial map commit.
+            if(nextState==ReturnLobby) progress={};
             clearStart();nextState=0;
             return StartState::Launch;
         }
@@ -3512,6 +3602,17 @@ StartState titleLobby(bool open,bool start) {
     auto& host=*links[0];
     auto& packet=host.campaign;
     unsigned page=packet.next>>8, flags=packet.next&255u;
+    if(host.leftBriefing) {
+        // Back on a guest should neither cancel everyone else's briefing
+        // nor bounce the guest straight back into the same screen.
+        bool atMap=(host.peerReady&request) || ((flags&AtSelect) &&
+            now-host.campaignAt<std::chrono::milliseconds(750));
+        if(atMap && !start && host.connected(now)) {
+            set(host,0);
+            return StartState::ResumeBriefing;
+        }
+        host.leftBriefing=false;
+    }
     if(page>=1 && page<=8 && !packet.mission && host.connected(now) &&
        now-host.campaignAt<std::chrono::milliseconds(750) &&
        (flags==Between || flags==AtSelect || flags==(AtSelect|AllHere) || flags==(AtSelect|AllHere|Commit))){
@@ -3520,6 +3621,7 @@ StartState titleLobby(bool open,bool start) {
         if(flags==Between || !packet.progress.level || !packet.progress.attempt)
             return StartState::Waiting;
         entryMap={page,packet.progress.level,packet.progress.attempt};
+        nextState=0;
         joining={};needHostMap=true;mapLocked=false;committedMission=0;
         set(host,ready|ack);
         return StartState::Launch;
@@ -3534,6 +3636,7 @@ StartState titleLobby(bool open,bool start) {
     }
     bool connected=host.connected(now) && (host.peerReady&ready);
     if(connected && (host.peerReady&request) && host.peerPage) {
+        if(nextState==ReturnLobby) { nextState=0;progress={}; }
         choice=host.peerPage-1;
         needHostMap=true; mapLocked=false;
         set(host,ready|ack);
@@ -3571,14 +3674,14 @@ unsigned joinArea(int seat) {
     std::lock_guard lock(gate);
     if(slot==1 && seat>=2 && seat<=4 && links[seat-2]) {
         auto& l=*links[seat-2];
-        return l.area|(l.peerUnit<<16);
+        return terrainSnapshot(l.area,l.peerUnit);
     }
     auto level=joining.mission?joining.level:progress.level;
     auto attempt=joining.mission?joining.attempt:progress.attempt;
     if(seat<1 || seat>4 || !backup.team.host ||
        backup.team.level!=level || backup.team.attempt!=attempt ||
        Clock::now()-backup.updated>std::chrono::seconds(2)) return 0;
-    return backup.team.areas[seat-1] | (backup.team.ports[seat-1]&0xffff0000u);
+    return terrainSnapshot(backup.team.areas[seat-1],backup.team.ports[seat-1]>>16);
 }
 JoinTarget pendingJoin() {
     std::lock_guard lock(gate);
@@ -3872,6 +3975,7 @@ const char *status(Marker (&m)[4]) {
     if (!slot)
         return "";
     if(removedByHost)return banNotice?"BANNED BY HOST - PAUSE TO QUIT":"KICKED BY HOST - PAUSE TO QUIT";
+    if(nextState==ReturnLobby) return "";
     if(awaitingSeats) return "WAITING FOR PLAYERS";
     if(nextState && !(nextState&Commit)) {
         if(slot!=1) return "WAITING FOR HOST";

@@ -23,12 +23,14 @@
 #include "common/options.h"
 #include "core/log.h"
 
+bool CoopNaming();
 namespace game {
 
 namespace {
 
 static std::atomic<unsigned> menuPress{};
 static std::atomic<ULONGLONG> chatClosed{};
+static std::atomic<int> chatRelease{};
 constexpr uint32_t kHostApplyDisplay = WM_APP + 1;  // main.cpp's kApplyDisplay
 constexpr intptr_t kKeyWasDown = 1 << 30;  // WM_KEYDOWN lParam: a held key's repeat
 
@@ -52,13 +54,14 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
             break;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
-            if(msg==WM_KEYDOWN && coop::pausePage() && !MenuOpen() &&
-               (wp==VK_RETURN || wp==VK_ESCAPE || wp==VK_UP || wp==VK_DOWN)) {
-                if(!(lp&kKeyWasDown)) menuPress=unsigned(wp);
-                *result=0;return true;
-            }
-            if(msg==WM_KEYDOWN && !MenuOpen() && coop::enabled() && coop::inMission() && !coop::endScreen() &&
-               (coop::typing() || (wp=='Y' && !coop::pausePage() && !(lp&kKeyWasDown)))) {
+            if(msg==WM_KEYDOWN && !MenuOpen() && coop::seat() &&
+               (coop::typing() || (wp=='Y' && !(lp&kKeyWasDown) &&
+                !CoopNaming() && !input::TextInputBusy()))) {
+                menuPress=0;
+                if(wp==VK_RETURN || wp==VK_ESCAPE) {
+                    chatRelease=int(wp);
+                    chatClosed=GetTickCount64()+200;
+                }
                 if(!coop::typing() || wp==VK_RETURN || wp==VK_ESCAPE || wp==VK_BACK) {
                     if(!(lp&kKeyWasDown) || wp==VK_BACK) coop::chatKey(int(wp));
                 } else {
@@ -66,7 +69,11 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
                     if(GetKeyboardState(keys) && ToUnicode(UINT(wp),UINT(lp>>16)&255,keys,chars,4,4)==1 &&
                        chars[0]>=32 && chars[0]<=126) coop::chatKey(int(chars[0]));
                 }
-                if(!coop::typing()) chatClosed=GetTickCount64()+200;
+                *result=0;return true;
+            }
+            if(msg==WM_KEYDOWN && coop::pausePage() && !MenuOpen() &&
+               (wp==VK_RETURN || wp==VK_ESCAPE || wp==VK_UP || wp==VK_DOWN)) {
+                if(!(lp&kKeyWasDown)) menuPress=unsigned(wp);
                 *result=0;return true;
             }
             // Catch short Enter taps between pad polls and ignore key repeats.
@@ -100,7 +107,7 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
             }
             break;
         case WM_CHAR:
-            input::OnChar(unsigned(wp));
+            if(!coop::typing()) input::OnChar(unsigned(wp));
             break;
         case WM_INPUT:
             input::OnRawInput(reinterpret_cast<void*>(lp));
@@ -214,6 +221,16 @@ void Pad(int port, input::Pad& pad) {
     }
     if(port==0 && coop::enabled()) {
         static bool prevA=false,prevB=false,prevStart=false,blockA=false,blockB=false,blockStart=false;
+        // Flash polls held keys independently of the window messages. A long
+        // Enter or Esc used for chat must not start a match or leave the room.
+        int release=chatRelease.load();
+        if(release && GetAsyncKeyState(release)>=0) chatRelease.compare_exchange_strong(release,0);
+        if(coop::typing() || chatRelease.load() || GetTickCount64()<chatClosed.load()) {
+            menuPress=0;
+            coop::packInput(false,false);
+            coop::holdScores(false);
+            pad=input::Pad{.connected=true};return;
+        }
         confirm=confirm || pad.analog[0]>64;
         back=back || pad.analog[1]>64;
         bool start=(pad.buttons&16)!=0;
@@ -225,8 +242,7 @@ void Pad(int port, input::Pad& pad) {
         blockB=back && (panel || blockB);
         blockStart=start && (panel || blockStart);
         bool play=coop::inMission() && !coop::endScreen() && !coop::spectating() &&
-            !panel && !app::MenuOpen() && !coop::pausePage() && !pressedStart &&
-            !coop::typing() && GetTickCount64()>=chatClosed.load();
+            !panel && !app::MenuOpen() && !coop::pausePage() && !pressedStart;
         coop::packInput(pack.read(pad,play),play);
         if(panel) {pad=input::Pad{.connected=true};return;}
         if(blockA) pad.analog[0]=0;
@@ -250,10 +266,6 @@ void Pad(int port, input::Pad& pad) {
                     ((pad.buttons&32) || (GetActiveWindow() && GetAsyncKeyState(VK_TAB)<0));
         coop::holdScores(scores);
         if(scores) pad.buttons &= ~32u;
-        if(coop::typing() || GetTickCount64()<chatClosed.load()) {
-            coop::holdScores(false);
-            pad=input::Pad{.connected=true};return;
-        }
         if(coop::inMission() && !app::MenuOpen() && !coop::pausePage() && pressedStart && !blockStart) {
             coop::setPausePage(true);
             blockStart=true;

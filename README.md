@@ -58,6 +58,10 @@ You can start solo and let friends join later. If you start together, everyone m
 | Kick a player (host only) | Type `/kick p2` in chat | — |
 | Ban a player (host only) | Type `/ban p2` in chat | — |
 
+Once you're in a room, press **Y** to chat in the lobby, at the mission briefing, during play or on the pause and results screens. **Enter** sends your message and **Esc** cancels it. Both leave the current menu open.
+
+At the briefing, guests can back out to the lobby and choose **Return to Briefing** when they're ready. If the host backs out, the whole squad returns to the lobby. Only the host can restart the mission.
+
 Use `p2`, `p3` or `p4` even if the player has a custom name. The new host becomes P1 and you take their slot. Kicked players can rejoin immediately. Bans last until the host leaves. On LAN, restarting the banned player's game also clears the ban.
 
 ## Original PC port

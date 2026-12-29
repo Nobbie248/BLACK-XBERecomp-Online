@@ -459,6 +459,8 @@ bool LeftButton() { return Active() && !g_settle && Down(VK_LBUTTON); }
 
 void TapConfirm() { g_confirm_until = NowMs() + kTapMs; }
 
+bool TextInputBusy() { return g_text.load() || KeyCaptureUp(); }
+
 void SetTextEntry(bool on) {
     if (g_text.exchange(on) == on) return;
     std::lock_guard lock(g_chars_lock);

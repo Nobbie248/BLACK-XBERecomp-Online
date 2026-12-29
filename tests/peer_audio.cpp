@@ -21,7 +21,9 @@ int main() {
     assert(sound::DecodePeerClip(adpcm, 35).empty());
     const auto clip = sound::DecodePeerClip(adpcm, sizeof adpcm);
     assert(clip.size() == 65 && clip.back() == 0);
-    const float listener[3]{}, front[]{0.f, 0.f, 1.f}, right[]{10.f, 0.f, 0.f};
+    // With the camera looking along +Z, screen right is -X.
+    const float listener[3]{}, front[]{0.f, 0.f, 1.f};
+    const float right[]{-10.f, 0.f, 0.f}, left[]{10.f, 0.f, 0.f};
     bins.fill(.1f);
     mix(bins.data(), 1);
     assert(bins[0] == .1f);
@@ -36,7 +38,11 @@ int main() {
     assert(bins[191 * stride] > .1f && bins[192 * stride] == .1f);
     bins.fill(0);
     sound::PeerFire(clip, right, listener, front);
-    mix(bins.data(), 1);
+    mix(bins.data(), 193);
     assert(bins[0] == 0 && std::abs(bins[1] - .1625f * std::sqrt(2.f)) < .0001f);
+    bins.fill(0);
+    sound::PeerFire(clip, left, listener, front);
+    mix(bins.data(), 1);
+    assert(bins[1] == 0 && std::abs(bins[0] - .1625f * std::sqrt(2.f)) < .0001f);
     std::puts("PASS squadmate gunfire decoding, timing, falloff and stereo mix");
 }

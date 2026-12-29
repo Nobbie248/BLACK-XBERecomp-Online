@@ -361,6 +361,11 @@ void Menu(X86Context& ctx, uint32_t ui) {
     bool menu = IsMenuPage(name);
     input::SetMenu(menu);
     int wheel = input::TakeWheel();
+    if(coop::typing()) {
+        held=input::LeftButton();
+        g_aim={};
+        return;
+    }
     Pointer p;
     bool pointer = menu && !game::OptionsCapturing() && input::Cursor(p.x, p.y, p.down);
     p.click = p.down && !held;

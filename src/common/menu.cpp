@@ -1089,29 +1089,41 @@ static LinkHud UpdateReconnect(const coop::Lobby& lobby) {
 // The native HUD alphabet folds lowercase into capitals. Draw only chat
 // with the panel renderer, in output pixels, above the gameplay HUD.
 static void DrawSquadChat(ImVec2 screen) {
-    if (!coop::seat() || !coop::inMission() || coop::pausePage() || coop::showingScores() ||
-        MenuOpen() || screen.x<=0 || screen.y<=0) return;
+    if (!coop::seat() || coop::showingScores() || MenuOpen() || screen.x<=0 || screen.y<=0) return;
     auto chat=coop::chatView();
-    if (!chat.editing && !chat.lines[3][0]) return;
+    if (!chat.editing && !chat.lines[0][0] && !chat.lines[1][0] &&
+        !chat.lines[2][0] && !chat.lines[3][0]) return;
     auto* draw=ImGui::GetForegroundDrawList();
     auto* font=ImGui::GetFont();
     float size=std::max(12.f,std::round(screen.y/54.f));
-    float x=std::round(screen.x*.03f), width=screen.x-2*x;
+    // Keep menu chat in the left margin, clear of the Flash buttons.
+    bool menu=!coop::inMission() || coop::pausePage() || coop::endScreen();
+    float x=std::round(screen.x*(menu?.02f:.03f));
+    float width=menu?std::round(screen.x*.32f):screen.x-2*x;
+    auto height=[&](const char* text){return font->CalcTextSizeA(size,screen.x*100,width,text).y;};
+    const auto prompt=std::string("> ")+chat.draft+"_";
+    const char* hint="Enter to send   Esc to cancel";
+    float base=std::round(screen.y*.79f);
+    if(menu){
+        float bottom=std::round(screen.y*.95f);
+        base=bottom-(chat.editing?height(prompt.c_str())+height(hint)+8:0);
+        float top=base;
+        for(auto& text:chat.lines) if(text[0]) top-=height(text)+3;
+        draw->AddRectFilled({x-6,top-5},{x+width+6,bottom+5},IM_COL32(0,0,0,185));
+    }
     auto line=[&](const char* text,float y,ImU32 color){
         draw->AddText(font,size,{x+1,y+1},IM_COL32(0,0,0,240),text,nullptr,width);
         draw->AddText(font,size,{x,y},color,text,nullptr,width);
     };
-    const float base=std::round(screen.y*.79f);
     float y=base;
     for(int i=3;i>=0;i--) if(chat.lines[i][0]){
-        y-=font->CalcTextSizeA(size,screen.x*100,width,chat.lines[i]).y+3;
+        y-=height(chat.lines[i])+3;
         line(chat.lines[i],y,chat.healed[i]?IM_COL32(82,240,107,255):
              chat.down[i]?IM_COL32(255,65,55,255):IM_COL32(247,247,233,255));
     }
     if(chat.editing){
-        auto prompt=std::string("> ")+chat.draft+"_";
         line(prompt.c_str(),base+3,IM_COL32(255,212,89,255));
-        line("Enter to send   Esc to cancel",base+8+font->CalcTextSizeA(size,screen.x*100,width,prompt.c_str()).y,
+        line(hint,base+8+height(prompt.c_str()),
              IM_COL32(220,220,215,255));
     }
 }

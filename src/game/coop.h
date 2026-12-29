@@ -53,8 +53,8 @@ unsigned missionChoice();
 void chooseMission(int delta);
 int takeMission();
 void queueMission();
-void announceNextMission(unsigned map);
-void armFinalReplay();
+void beginResults(unsigned mission,bool passed);
+void armReplay(unsigned map);
 inline constexpr unsigned ChatLimit=54;
 struct ChatView { char lines[4][ChatLimit+16]; bool down[4],healed[4]; char draft[ChatLimit+1]; bool editing; };
 ChatView chatView();
@@ -218,8 +218,11 @@ constexpr bool validRoundSpeed(float speed) { return speed>0 && speed<=1000; }
 // Only level identifiers cross the network. Each machine resolves its own objects.
 struct Encounter { uint32_t node,spawn,wave,spawnHigh=0; };
 struct WaveProgress { uint32_t node,spawn,next,remaining; };
+// Some mission actors have no soldier ID. Zero marks an empty network
+// record, so use the stable script node for these actors only.
+constexpr uint32_t soldierKey(uint32_t spawn,uint32_t node) {return spawn?spawn:node;}
 void recordWave(WaveProgress wave);
-WaveProgress waveProgress(uint32_t node,uint32_t spawn);
+WaveProgress waveProgress(uint32_t node,uint32_t spawn,unsigned* nextWave=nullptr);
 void authorize(unsigned index,Encounter value);
 void requestEncounter(Encounter value);
 // A fresh roster with no matching wave returns true with an empty value.
@@ -353,7 +356,7 @@ unsigned playerLimit();
 const char* lanHostError();
 bool begin(bool host, uint32_t address, uint32_t room, int guest = 2, Route route = Route::Lan, unsigned skill=1, unsigned seats=4);
 int seat();
-void streamingArea(unsigned area,unsigned stream=0);
+unsigned streamingArea(unsigned resident,unsigned stream=0);
 int enemyOwner();
 bool controlsEnemies();
 bool sameArea(unsigned seat);
@@ -378,7 +381,7 @@ struct Lobby {
 };
 Lobby poll();
 void retryHost();
-enum class StartState { Waiting, Ready, Starting, Launch, Join, Rejoin };
+enum class StartState { Waiting, Ready, Starting, Launch, Join, Rejoin, ReturnLobby, ResumeBriefing };
 struct JoinTarget { uint32_t mission,attempt,level; bool late=false; };
 JoinTarget pendingJoin();
 unsigned joinArea(int seat);
@@ -386,7 +389,7 @@ bool prepareMissionLoad();
 unsigned resolveJoinAttempt(unsigned mission,unsigned level);
 void finishJoin();
 uint32_t peerSession(int seat);
-StartState nextLobby(bool open,bool start,unsigned map,bool initial);
+StartState nextLobby(bool open,bool start,unsigned map,bool initial,bool back=false);
 StartState titleLobby(bool open,bool start);
 void soldierActive();
 void ammo(uint32_t before, uint32_t after);

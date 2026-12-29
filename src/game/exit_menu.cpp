@@ -3,6 +3,7 @@
 // Back on the title menu, which did nothing on the console, opens the same page. The page is the pause menu's and
 // plays PAudio's sound ids, which the front end's FEAudio bank holds other sounds under, so they are mapped.
 #include <cstring>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include "game/coop.h"
@@ -74,6 +75,8 @@ constexpr uint32_t kSoundArg = 4;  // the Flash sound callback's id, cdecl
 
 const TitleMenu* g_return = &kTitleMenus[1];  // the title menu No goes back to
 bool g_confirm_ready = false;  // the page's No and back lead there
+bool restartQuestion = false;
+bool quitMission = false;
 bool g_quitting = false;
 bool g_reported = false;  // a failure is logged once
 
@@ -176,6 +179,7 @@ static int stockCount=0;
 static ULONGLONG launchUntil=0,pressAt=0;
 // The briefing uses campaign order (0..7), not the loader's map IDs.
 static int briefing=-1;
+static unsigned nativeResult=0;
 static int previousSkill=-1;
 static void ApplyHostDifficulty() {
     if(!coop::enabled() || !R32(kGame)) return;
@@ -224,7 +228,8 @@ struct NetworkSetup {
         key[vk]=down;
         return edge;
     }
-    bool naming=false, nameRow=false;
+    std::atomic<bool> naming{false};
+    bool nameRow=false;
     std::string name;
     void nameField(X86Context& ctx,uint32_t ui,unsigned input,int field,const char* prefix) {
         W32(ui+kMenuInput,0);
@@ -729,14 +734,17 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
                 if(focus!=lobbyRows[6]) flash::Focus(ctx,lobbyRows[6]);
                 setup.nameField(ctx,ui,input,6,"PLAYER  ");
                 if(input==kInputConfirm) coop::setName(setup.name);
-                return;
-            }
-            auto player=coop::configuredName();
-            game::CoopRow(ctx,6,0,("PLAYER  "+(player.empty()?std::string("DEFAULT"):player)).c_str());
-            if(focus==lobbyRows[6] && input==kInputConfirm) {
-                W32(ui+kMenuInput,0);
-                setup.name=player;setup.cursor=unsigned(player.size());setup.naming=true;
-                return;
+                input=0;
+                pick=-1;
+            } else {
+                auto player=coop::configuredName();
+                game::CoopRow(ctx,6,0,("PLAYER  "+(player.empty()?std::string("DEFAULT"):player)).c_str());
+                if(focus==lobbyRows[6] && input==kInputConfirm) {
+                    W32(ui+kMenuInput,0);
+                    coop::titleLobby(false,false);
+                    setup.name=player;setup.cursor=unsigned(player.size());setup.naming=true;
+                    return;
+                }
             }
             if(focus==lobbyRows[4] && (input==kInputConfirm || input==kInputLeft || input==kInputRight)) {
                 W32(ui+kMenuInput,0);
@@ -756,15 +764,12 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         }
     }
     if(input==kInputConfirm || input==kInputBack) W32(ui+kMenuInput,0);
-    if((pick==3 || input==kInputBack) && servers.page==ServerBrowser::Lan && coop::enabled()) {
+    if((pick==3 || input==kInputBack) && coop::enabled()) {
+        bool server=online::active();
         coop::titleLobby(false,false);
         coop::leave();
-        servers.go(ctx,ServerBrowser::Lan,servers.lanFocus);
-        return;
-    }
-    if(pick==3 && coop::seat()==1) {
-        coop::leave();
-        flash::Focus(ctx,lobbyRows[0]);
+        if(server) servers.go(ctx,ServerBrowser::Server,servers.serverFocus);
+        else servers.go(ctx,ServerBrowser::Lan,servers.lanFocus);
         return;
     }
     if(pick==3 || input==kInputBack) {
@@ -788,7 +793,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         if(coop::seat()==1) coop::chooseMission(input==kInputLeft?-1:1);
     }
     auto lobby=coop::poll();
-    auto state=coop::titleLobby(!app::MenuOpen(),connected && pick==0);
+    auto state=coop::titleLobby(!app::MenuOpen() && !setup.naming,connected && pick==0);
     bool host=coop::seat()==1;
     using S=coop::StartState;
     if(state==S::Launch) {
@@ -806,6 +811,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
                   state==S::Ready?(host?"START MISSION":"WAITING FOR HOST"):"STARTING";
         if(state==S::Join) labels[0]="JOIN IN PROGRESS";
         if(state==S::Rejoin) labels[0]="REJOIN MISSION";
+        if(state==S::ResumeBriefing) labels[0]="RETURN TO BRIEFING";
         auto choice=coop::missionChoice();
         if(host && online::active()) online::updateLobby(choice,coop::respawnLimit(),coop::friendlyFire(),coop::silverWeapons());
         missionLabel=std::string(host?"< ":"HOST  ")+std::to_string(choice+1)+" "+missionNames[choice]+(host?" >":"");
@@ -959,6 +965,23 @@ void Tick(X86Context& ctx, uint32_t ui) {
             }
         }
     }
+    // RestartLevel from Pause reloads just this machine. Guests can dismiss
+    // the warning but cannot commit a separate attempt.
+    if(restartQuestion && coop::seat()>1 && HasPrefix(page,kConfirmPage)) {
+        auto no=Member(ctx,root,"noButton");
+        auto yesClip=Member(ctx,Member(ctx,root,"yesButton"),"movieClip");
+        auto noClip=Member(ctx,no,"movieClip");
+        if(flash::IsClip(yesClip) && flash::IsClip(noClip)) {
+            if(R32(yesClip+flash::kClipFlags)&flash::kClipShown) {
+                game::CoopRow(ctx,0,noClip,"BACK");
+                flash::Focus(ctx,no);
+                Visible(yesClip,false);
+            }
+            if(R32(ui+kMenuInput)!=kInputBack && R32(ui+kMenuInput)!=kInputConfirm)
+                W32(ui+kMenuInput,kNoInput);
+        }
+        if(R32(ui+kMenuInput)==kInputConfirm) W32(ui+kMenuInput,kInputBack);
+    }
     // A guest may have opened a local confirmation while the host was deciding.
     // Back out first, without answering it or consuming the retry early.
     static bool failureDialog=false;
@@ -982,11 +1005,9 @@ void Tick(X86Context& ctx, uint32_t ui) {
         }
     }
     // Leave only after the native mission teardown has returned to the title.
-    static bool pausedInMission=false;
-    if(!coop::enabled()) pausedInMission=false;
-    else if(coop::originalPause() && HasPrefix(page,"PauseMenu")) pausedInMission=true;
-    else if(pausedInMission && FindTitleMenu(page)) {
-        pausedInMission=false;
+    if(!coop::enabled()) quitMission=false;
+    else if(quitMission && FindTitleMenu(page)) {
+        quitMission=false;
         coop::leave();
     }
     if(previousSkill>=0 && FindTitleMenu(page) && !coop::enabled() && R32(kGame)) {
@@ -1009,22 +1030,37 @@ void Tick(X86Context& ctx, uint32_t ui) {
             }
         }
     }
-    static bool afterResults=false,advance=false;
+    static bool afterResults=false,advance=false,missedTarget=false;
+    static int finishedMission=-1;
+    if(!coop::enabled()) finishedMission=-1;
     if(!coop::enabled() || FindTitleMenu(page)) {
         if(!coop::enabled() || afterResults) briefing=-1;
-        afterResults=advance=false;
+        afterResults=advance=missedTarget=false;
     }
-    if(coop::enabled() && !afterResults && HasPrefix(page,"ResultsScreen") && R32(kGame)) {
+    if(!coop::enabled() || FindTitleMenu(page) || HasPrefix(page,"FMVPlayer")) nativeResult=0;
+    bool easyResults=HasPrefix(page,"ResultsEasy");
+    if(coop::enabled() && !afterResults && R32(kGame) &&
+       (easyResults || (nativeResult && (HasPrefix(page,"ResultsScreen") || HasPrefix(page,"Unlocks"))))) {
         // Replaying an earlier mission must not jump to the furthest
         // unlock on either player's profile. Replay Gulag after the finale.
         auto completed=G<uint8_t>(R32(kGame)+0x2020c);
         for(unsigned i=0;i<std::size(coop::missionMaps);i++) if(coop::missionMaps[i]==completed) {
-            briefing=coop::resultsBriefing(i);
-            if(coop::seat()==1) coop::announceNextMission(briefing);
+            // Use the same verdict as the native rewards page (11C0A0).
+            // 1 = missed the side-objective target, 2 = passed. A profile
+            // can still earn an Easy unlock after failing on Normal.
+            missedTarget=!easyResults && nativeResult==1;
+            finishedMission=int(i);
+            coop::beginResults(i,!missedTarget);
+            briefing=missedTarget && coop::seat()==1?i:coop::resultsBriefing(i);
             afterResults=true;
             break;
         }
     }
+    // Only dismiss the reward notice. Profile creation, save slots and
+    // confirmation prompts remain under the individual player's control.
+    if(afterResults && missedTarget && HasPrefix(page,"Unlocks") &&
+       InputTaken(ui) && !R32(ui+kPageLeaving) && R32(ui+kPageAsked)!=1)
+        W32(ui+kMenuInput,kInputConfirm);
     if(briefing>=0) {
         bool initial=!afterResults;
         bool select=HasPrefix(page,"MissionModeSelect");
@@ -1037,20 +1073,26 @@ void Tick(X86Context& ctx, uint32_t ui) {
         unsigned map=R32(0x2ac320);
         open=open && map==unsigned(briefing);
         auto state=joining?coop::StartState::Launch:
-            coop::nextLobby(open && !back,open && key==kInputConfirm,map,initial);
+            coop::nextLobby(open,open && key==kInputConfirm,map,initial,back);
         if(select) {
-            if(initial) launchUntil=back?0:GetTickCount64()+20000;
-            if(back && initial) briefing=-1;
-            if(!back) W32(ui+kMenuInput,0);
-            if(open && !back && state==coop::StartState::Launch) {
+            if(state==coop::StartState::ReturnLobby) {
+                autoLobby=true;
+                launchUntil=0;
+                W32(ui+kMenuInput,InputTaken(ui) && !R32(ui+kPageLeaving) &&
+                    R32(ui+kPageAsked)!=1?kInputBack:kNoInput);
+                return;
+            }
+            if(initial) launchUntil=GetTickCount64()+20000;
+            W32(ui+kMenuInput,0);
+            if(open && state==coop::StartState::Launch) {
                 W32(ui+kMenuInput,kInputConfirm);
                 advance=true;
             }
         } else if(!initial && advance && HasPrefix(page,"Difficulty")) {
             W32(ui+kMenuInput,InputTaken(ui) && !R32(ui+kPageLeaving)?kInputConfirm:0);
         } else if(advance && HasPrefix(page,"FMVPlayer")) {
-            if(afterResults && R32(kGame) && G<uint8_t>(R32(kGame)+0x2020c)==8)
-                coop::armFinalReplay();
+            if(finishedMission==briefing) coop::armReplay(coop::missionMaps[briefing]);
+            finishedMission=-1;
             afterResults=advance=false;
         }
     }
@@ -1084,6 +1126,8 @@ void Tick(X86Context& ctx, uint32_t ui) {
 
 }  // namespace
 
+bool CoopNaming() { return setup.naming.load(); }
+
 // Overlay coordinates are in the title movie's 480-line space.
 bool CoopMenuEffects(unsigned& elapsed,int& total,int& visible,int& first) {
     if(!lobbyOpen || launchUntil>GetTickCount64()) return false;
@@ -1095,19 +1139,70 @@ bool CoopMenuEffects(unsigned& elapsed,int& total,int& visible,int& first) {
     return elapsed<600 || (visible>0 && total>visible);
 }
 
-// The stock page picks the last unlocked mission unless it has a previous
-// selection. Seed that selection before Flash builds the map and markers.
+// Observe the game's own evaluation. Never recompute or write profile data.
+X86_EXTERN_FUNC(__imp__sub_001F5B90);
+X86_FUNC(sub_001F5B90) {
+    __imp__sub_001F5B90(ctx,base);
+    if(coop::enabled() && (ctx.eax==1 || ctx.eax==2)) nativeResult=ctx.eax;
+}
+
+// Opening Pause, then resuming or restarting, must not disband the room
+// when a later Results screen returns the squad to the title movie.
+X86_EXTERN_FUNC(__imp__sub_00124850);
+X86_FUNC(sub_00124850) { // QuitLevel
+    quitMission=coop::enabled();
+    __imp__sub_00124850(ctx,base);
+}
+X86_EXTERN_FUNC(__imp__sub_00124750);
+X86_FUNC(sub_00124750) { // QuitFromMissionFailed
+    quitMission=coop::enabled();
+    __imp__sub_00124750(ctx,base);
+}
+
+// SetupConfirmWarning also serves Quit. Only change the restart prompt.
+X86_EXTERN_FUNC(__imp__sub_0011A660);
+X86_FUNC(sub_0011A660) {
+    const auto question=R32(ctx.esp+4);
+    restartQuestion=coop::seat()>1 && question &&
+        HasPrefix(static_cast<const char*>(HostPtr(question)),"RestartConfirm");
+    __imp__sub_0011A660(ctx,base);
+    if(restartQuestion) {
+        auto call=ctx;
+        call.eax=kConfirmMessage;
+        call.ebx=flash::Text("ONLY THE HOST CAN RESTART THE MISSION");
+        CallGuest(call,kSetBindingText,{});
+    }
+}
+
+// Pause uses RestartLevel, a different callback from MissionFailed.
+// Reuse the attempt-scoped retry announcement so a slower client catches
+// the restart even if the host has already finished loading.
+X86_EXTERN_FUNC(__imp__sub_00124250);
+X86_FUNC(sub_00124250) {
+    if(coop::seat()>1) return;
+    if(coop::seat()==1) {
+        if(R32(kWorld)) coop::armReplay(G<uint8_t>(R32(kWorld)+0x5aec));
+        coop::reportMissionFailure();
+        coop::confirmRetry(coop::Retry::Restart);
+    }
+    __imp__sub_00124250(ctx,base);
+}
+
 // These are the confirmed RestartMission and ContinueMission callbacks.
 X86_EXTERN_FUNC(__imp__sub_00124190);
 X86_FUNC(sub_00124190) {
+    if(coop::seat()>1 && coop::pendingRetry()!=coop::Retry::Restart) return;
     if(coop::seat()==1) coop::confirmRetry(coop::Retry::Restart);
     __imp__sub_00124190(ctx,base);
 }
 X86_EXTERN_FUNC(__imp__sub_001240D0);
 X86_FUNC(sub_001240D0) {
+    if(coop::seat()>1 && coop::pendingRetry()!=coop::Retry::Continue) return;
     if(coop::seat()==1) coop::confirmRetry(coop::Retry::Continue);
     __imp__sub_001240D0(ctx,base);
 }
+// The stock page picks the last unlocked mission unless it has a previous
+// selection. Seed that selection before Flash builds the map and markers.
 X86_EXTERN_FUNC(__imp__sub_00115030);
 X86_FUNC(sub_00115030) {
     if(briefing<0 || !coop::enabled()) return __imp__sub_00115030(ctx,base);
@@ -1156,6 +1251,12 @@ void ExitMenu(X86Context& ctx, uint8_t*) {
     // 0x124374 consumes pending page requests. Reject only attract movies
     // from the title while the co-op controls own it, before the fade starts.
     auto ui=ctx.ebp;
+    // Without a profile, Start normally skips the briefing altogether.
+    // Enter the same native map screen as a player with an existing save.
+    if(coop::enabled() && lobbyOpen && briefing>=0 && launchUntil>GetTickCount64() &&
+       R32(ui+kPageAsked)==1 && HasPrefix(static_cast<const char*>(HostPtr(ui+kPageName)),"blacktitlemenu2") &&
+       HasPrefix(static_cast<const char*>(HostPtr(ui+kTargetPage)),"Difficulty"))
+        std::memcpy(HostPtr(ui+kTargetPage),"MissionModeSelect",sizeof("MissionModeSelect"));
     if(lobbyOpen && !launchUntil && briefing<0 && R32(ui+kPageAsked)==1 &&
        FindTitleMenu(static_cast<const char*>(HostPtr(ui+kPageName))) &&
        HasPrefix(static_cast<const char*>(HostPtr(ui+kTargetPage)),"FMVPlayer")) {

@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
         if(primary){
             progress={12345,7,11};
             choice=1;
-            announceNextMission(2); // Treneska -> Naszran Town (internal ID 5)
+            beginResults(1,true); // Treneska -> Naszran Town (internal ID 5)
             assert(missionChoice()==2);
         }
         bool mapOpen=false,waiting=false,ready=false,launched=false;
@@ -835,6 +835,52 @@ int main(int argc, char **argv) {
             puts("PASS four-seat trigger eligibility, stale peers and shared credit skip");
         }
         {
+            // Bridge: two script nodes share one soldier definition. P4
+            // joins after the first soldier has already been removed.
+            constexpr unsigned first=0x9637e47d,second=0x9637e47f,spawn=0x9637e47e;
+            slot=4;owner=1;areaId=0x701;areaMask=9;
+            waves::add({first,spawn,2,0},false);
+            waves::add({first,spawn,1,1},false);
+            requestEncounter({first,spawn,0});
+            requestEncounter({second,spawn,0});
+            bool found=false;
+            for(auto& e:encounters.entries) {
+                assert(e.node!=first);
+                if(e.node==second) {
+                    assert(e.wave==2);
+                    found=true;
+                }
+            }
+            assert(found);
+            unsigned next=0;
+            assert(!waveProgress(second,spawn,&next).next && next==2);
+            assert(!waveProgress(first,spawn).remaining);
+            waves::add({second,spawn,3,4},false);
+            assert(waveProgress(first,spawn,&next).next==2 && next==3);
+            waves::reset();
+            assert(!waveProgress(second,spawn,&next).next && next==0);
+            encounters={};slot=0;areaId=0;areaMask=15;
+            puts("PASS P4 can request the second Bridge encounter without replaying the first");
+        }
+        {
+            // Foundry uses separate nodes with a null default soldier ID.
+            constexpr unsigned a=0xdb80be7c,b=0xdb80b2bf;
+            static_assert(soldierKey(0,a)==a && soldierKey(0,b)==b);
+            static_assert(soldierKey(0xdb80be9e,a)==0xdb80be9e);
+            static_assert(soldierKey(0,0x8cbc9000)!=soldierKey(0,0xa7a00000));
+            slot=4;owner=1;
+            requestEncounter({a,soldierKey(0,a),0});
+            requestEncounter({b,soldierKey(0,b),0});
+            bool sawA=false,sawB=false;
+            for(auto& e:encounters.entries) {
+                sawA|=e.node==a && e.spawn==a;
+                sawB|=e.node==b && e.spawn==b;
+            }
+            assert(sawA && sawB);
+            encounters={};slot=0;
+            puts("PASS anonymous soldiers keep separate nonzero encounter keys");
+        }
+        {
             slot=1; participants=nextState=0; progress={};
             for(auto& l:links) {l=std::make_unique<Link>();l->hosting=true;}
             links[0]->seen=Clock::now()-std::chrono::seconds(5);
@@ -852,6 +898,58 @@ int main(int argc, char **argv) {
             for(auto& l:links) l.reset();
             slot=0;participants=nextState=0;progress={};
             puts("PASS solo co-op start, late arrival during briefing and solo level transition");
+        }
+        {
+            slot=1;progress={55,7};participants=1;
+            for(auto& l:links) l=std::make_unique<Link>();
+            auto& h=*links[0];
+            h.seen=Clock::now();
+            h.localReady=48;h.peerReady=80;
+            beginResults(0,false);
+            assert(missionChoice()==0 && !upcoming && !h.localReady && !h.peerReady);
+            assert(nextLobby(false,false,0,false)==StartState::ReturnLobby);
+            assert(nextLobby(true,true,0,false)==StartState::ReturnLobby);
+            assert(titleLobby(true,true)==StartState::Waiting); // guest still saving
+            h.peerReady=16;
+            assert(titleLobby(true,true)==StartState::Starting);
+            h.peerReady=80;h.peerPage=1;
+            assert(titleLobby(true,false)==StartState::Launch && !nextState && !progress.level);
+            slot=2;progress={55,7};
+            beginResults(0,true); // host verdict overrides a differing local tally
+            h.campaignAt=Clock::now();h.campaign.next=ReturnLobby;
+            h.campaign.progress={55,6};
+            assert(nextLobby(true,true,1,false)==StartState::Waiting);
+            h.campaign.progress=progress;
+            assert(nextLobby(true,false,1,false)==StartState::ReturnLobby);
+            h.peerReady=48;
+            assert(titleLobby(true,false)==StartState::Launch && !nextState);
+            assert(nextLobby(true,false,0,true)==StartState::Waiting);
+            for(auto& l:links) l.reset();
+            slot=0;participants=nextState=0;progress={};needHostMap=false;
+            puts("PASS side-objective failure returns squad to lobby and waits for saves before retry");
+        }
+        {
+            slot=2;
+            links[0]=std::make_unique<Link>();
+            auto& h=*links[0];
+            h.seen=h.campaignAt=Clock::now();
+            h.peerReady=48;h.peerPage=1;
+            assert(titleLobby(true,false)==StartState::Launch);
+            assert(nextLobby(true,false,0,true,true)==StartState::ReturnLobby);
+            assert(titleLobby(true,false)==StartState::ResumeBriefing && !h.localReady);
+            assert(titleLobby(true,true)==StartState::Launch);
+            h.campaign.next=ReturnLobby;
+            assert(nextLobby(true,false,0,true)==StartState::Waiting); // stale cancellation
+            h.peerReady=16;
+            assert(nextLobby(true,false,0,true)==StartState::ReturnLobby);
+            slot=1;nextState=AtSelect|InitialSelect|(1<<8);
+            links[1]=std::make_unique<Link>();links[2]=std::make_unique<Link>();
+            queueMission();
+            assert(nextLobby(true,false,0,true,true)==StartState::ReturnLobby);
+            assert(takeMission()==-1 && !h.localReady && !h.peerReady);
+            for(auto& l:links) l.reset();
+            slot=0;nextState=0;needHostMap=false;
+            puts("PASS briefing back, guest return, host cancellation and stale packet rejection");
         }
         {
             for(auto& l:links) l=std::make_unique<Link>();
@@ -1005,6 +1103,30 @@ int main(int argc, char **argv) {
             for(auto& l:links)l.reset();
             slot=0;areaId=streamState=0;areaMask=15;encounters={};board={};
             puts("PASS early P2-P4 wait for host, preserve initial spawns and delegate later areas");
+        }
+        {
+            slot=4;owner=1;areaId=0x101;areaMask=15;
+            links[0]=std::make_unique<Link>();
+            auto& link=*links[0];
+            link.last=link.encounterAt=Clock::now();link.live=true;
+            link.incomingEncounters.entries[0]={0x255bb20a,0x255bb20b,0};
+            Encounter entry{};
+            assert(streamingArea(0x103,2)==0x101);
+            assert(encounter(0x255bb20a,entry) && entry.spawn==0x255bb20b);
+            assert(terrainSnapshot(areaId,streamState)==0x20103);
+            assert(streamingArea(0x103,2|256)==0x103);
+            assert(!enemyOwner() && !link.incomingEncounters.entries[0].node);
+            for(unsigned map:missionMaps) for(unsigned current=1;current<=7;++current) {
+                unsigned odd=(map<<8)|(current|1);
+                for(unsigned stream:{current,current|256u}) {
+                    auto group=simulationArea(odd,stream);
+                    assert(terrainSnapshot(group,stream)==(odd|(stream<<16)));
+                    assert(group==((current&1 || stream&256)?odd:odd-2));
+                }
+            }
+            assert(simulationArea(0x105,0)==0x105 && simulationArea(0x105,2)==0x105);
+            links[0].reset();slot=0;owner=1;areaId=streamState=0;areaMask=15;
+            puts("PASS P4 keeps corridor encounters until activation and reports the resident terrain");
         }
         {
             auto at=Clock::now();
@@ -1281,6 +1403,37 @@ int main(int argc, char **argv) {
             }
             resetChat();slot=3;
             puts("PASS host-only kick and ban, invalid slots, UDP notice, blocked reconnect and vacant slot reuse");
+            {
+                // A room has only heartbeats until the players enter the world.
+                Link host(0,44034,44035,91),guest(htonl(INADDR_LOOPBACK),44035,44034,91);
+                host.peerSeat=3;
+                progress={};
+                guest.tick({},Clock::now());
+                Sleep(10);slot=1;host.tick({},Clock::now());host.tick({},Clock::now());
+                Sleep(10);slot=3;guest.tick({},Clock::now());
+                auto now=Clock::now();
+                assert(!host.active(now) && !guest.active(now));
+                assert(host.connected(now) && guest.connected(now) && host.helloIdentity==session);
+                myName="BRAVO";
+                chatKey('Y');chatKey('H');chatKey('i');chatKey(13);
+                guest.tick({},Clock::now());
+                resetChat();slot=1;myName="ALPHA";progress={5,1};
+                Sleep(10);host.tick({},Clock::now());
+                assert(!std::strcmp(chatView().lines[3],"BRAVO  Hi"));
+                resetChat(true);
+                assert(!std::strcmp(chatView().lines[3],"BRAVO  Hi"));
+                chatKey('Y');chatKey('O');chatKey('K');chatKey(13);
+                host.nextChat={};host.tick({},Clock::now());
+                resetChat();slot=3;myName.clear();progress={};
+                Sleep(10);guest.tick({},Clock::now());
+                assert(!std::strcmp(chatView().lines[3],"ALPHA  OK"));
+                auto fake=chat[3].msg;fake.source=3;fake.room=91;fake.identity=session+1;
+                guest.transmit(&fake,sizeof(fake));
+                resetChat();slot=1;Sleep(10);host.tick({},Clock::now());
+                assert(!chatView().lines[3][0]);
+                slot=3;progress={5,1};
+                puts("PASS named lobby chat before spawning, across different pages and invalid session rejection");
+            }
             const std::string full=std::string("Meet me by the stairs! ")+std::string(31,'x');
             assert(full.size()==54);
             chatKey('Y');
