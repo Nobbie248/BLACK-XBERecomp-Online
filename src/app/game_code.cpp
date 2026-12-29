@@ -13,6 +13,7 @@
 #include <bcrypt.h>
 #include <shlobj.h>
 #include "compiler_hashes.h"
+#include "build_info.h"
 
 #include <algorithm>
 #include <atomic>
@@ -435,13 +436,43 @@ bool Compile(std::vector<Job>& jobs, Processes& run) {
     return true;
 }
 
+// Older updaters replace only the EXE. Use its matching imports on every
+// release link, even if the original compiler folder predates new hooks.
+// PrepareGameCode holds the game-code mutex through this step and the link.
+bool ImportLibrary(const Image& image, fs::path& path) {
+#ifdef BLACK_IMPORT_LIB
+    if (image.xbe == IMAGE_XBE) {
+        HRSRC res = FindResourceW(nullptr, L"BLACK_IMPORTS", RT_RCDATA);
+        DWORD size = res ? SizeofResource(nullptr, res) : 0;
+        auto data = size ? LockResource(LoadResource(nullptr, res)) : nullptr;
+        if (!data) return RecordFailure(L"Missing embedded BLACK import library. Restore BLACK.exe.");
+        path = WorkDir(image) / L"host-imports.lib";
+        // Never truncate the installed library or follow a stale work-file link.
+        DeleteFileW(path.c_str());
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            return RecordFailure(L"Could not create host-imports.lib in the compiler work folder.");
+        DWORD written = 0;
+        bool ok = WriteFile(file, data, size, &written, nullptr) && written == size;
+        if (!CloseHandle(file) || !ok)
+            return RecordFailure(L"Could not write the complete BLACK import library.");
+        return true;
+    }
+#endif
+    path = CompilerDir() / (image.exe + L".lib");
+    return true;
+}
+
 // lld links the objects against the executable's exports into the DLL, then the stamp says what it was built from
 bool Link(const Target& target, Processes& run) {
     const Image& image = *target.image;
     fs::path work = WorkDir(image);
+    fs::path imports;
+    if (!ImportLibrary(image, imports)) return false;
     std::wstring command = Quote(CompilerDir() / "lld-link.exe") + L" " + kLinkFlags + L" /def:exports.def";
     command += L" /implib:code.lib /out:" + Quote(CodeDll(image));
-    command += L" " + Quote(CompilerDir() / (image.exe + L".lib")) + L" x86_func_mapping.obj";
+    command += L" " + Quote(imports) + L" x86_func_mapping.obj";
     for (uint32_t i = 0; i < PartitionCount(image); i++) command += L" x86_recomp." + std::to_wstring(i) + L".obj";
     std::wstring dll = CodeDll(image).filename().wstring();
     std::vector<HANDLE> process{run.Start(command, work)};

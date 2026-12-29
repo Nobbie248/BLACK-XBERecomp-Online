@@ -58,6 +58,10 @@ def verify(archive, manifest, version, exe=None):
             raise ValueError("Archive inventory mismatch")
         if checks.get('BLACK.exe') != digest:
             raise ValueError("Packaged BLACK.exe differs from signed update")
+        if version >= 10:
+            library = z.read('compiler/BLACK.lib')
+            if not library.startswith(b'!<arch>\n') or library not in z.read('BLACK.exe'):
+                raise ValueError("Embedded import library differs from compiler/BLACK.lib")
         for name, expected in checks.items():
             with z.open(name) as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:

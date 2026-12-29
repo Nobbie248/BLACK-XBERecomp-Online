@@ -1,4 +1,5 @@
 """Stage only known runtime files. Never archive a populated working directory."""
+import ctypes
 import hashlib
 import os
 import re
@@ -32,10 +33,37 @@ def verify_tools(out):
             raise ValueError(f'Unverified compiler {name}. Check the SDK build and LLVM version.')
 
 
+def verify_imports(exe, library):
+    # Read RCDATA as data only. Never run the game during packaging.
+    api = ctypes.WinDLL('kernel32', use_last_error=True)
+    ptr, text, dword = ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32
+    for fn, result, args in [
+        (api.LoadLibraryExW, ptr, [text, ptr, dword]),
+        (api.FindResourceW, ptr, [ptr, text, ptr]),
+        (api.SizeofResource, dword, [ptr, ptr]),
+        (api.LoadResource, ptr, [ptr, ptr]),
+        (api.LockResource, ptr, [ptr]),
+        (api.FreeLibrary, ctypes.c_int, [ptr]),
+    ]:
+        fn.restype, fn.argtypes = result, args
+    module = api.LoadLibraryExW(str(exe.resolve()), None, 0x22)  # DATAFILE | IMAGE_RESOURCE
+    if not module:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        resource = api.FindResourceW(module, 'BLACK_IMPORTS', 10)
+        size = api.SizeofResource(module, resource) if resource else 0
+        data = api.LockResource(api.LoadResource(module, resource)) if size else None
+        if not data or ctypes.string_at(data, size) != library.read_bytes():
+            raise ValueError('Missing or stale embedded BLACK.lib. Build both release passes.')
+    finally:
+        api.FreeLibrary(module)
+
+
 def package(out, d3d, crt, dest):
     if re.search(r'^BLACK_PORTABLE_SHA256:STRING=.+$', (out/'CMakeCache.txt').read_text(), re.M):
         raise ValueError('A pinned portable build cannot be used for a first-run compiler package')
     verify_tools(out)
+    verify_imports(out/'BLACK.exe', out/'compiler/BLACK.lib')
     files = {'BLACK.exe': out/'BLACK.exe', d3d.name: d3d}
     for name in ('dxcompiler.dll', 'dxil.dll', 'FSR/license.txt'):
         files[name] = out/name
