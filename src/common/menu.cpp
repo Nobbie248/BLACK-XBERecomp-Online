@@ -9,6 +9,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -27,6 +28,7 @@
 #include "audio/audio.h"
 #include "common/gyro.h"
 #include "common/menu.h"
+#include "common/updates.h"
 #include "game/coop.h"
 #include "common/monitor.h"
 #include "common/mouse_keyboard.h"
@@ -955,6 +957,71 @@ void DrawFooter(float em) {
     ImGui::EndDisabled();
 }
 
+void DrawUpdateReview() {
+    const auto review=updates::details();
+    const auto vp=ImGui::GetMainViewport();
+    const float em=ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(vp->GetCenter(),ImGuiCond_Always,{.5f,.5f});
+    ImGui::SetNextWindowSize({std::min(48*em,vp->Size.x*.9f),std::min(32*em,vp->Size.y*.86f)});
+    ImGui::GetBackgroundDrawList()->AddRectFilled(vp->Pos,{vp->Pos.x+vp->Size.x,vp->Pos.y+vp->Size.y},IM_COL32(0,0,0,135));
+    for(const auto& [col,color]:kPanelColors) ImGui::PushStyleColor(col,color);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{1.4f*em,1.2f*em});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding,0.f);
+    if(ImGui::Begin("##release-notes",nullptr,ImGuiWindowFlags_NoDecoration |
+                    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+        const bool opening=ImGui::IsWindowAppearing();
+        if(opening) {
+            ImGui::SetWindowFocus();
+            input::ReleaseCursor();
+        }
+        ImGui::TextColored(kHeading,"NEW UPDATE AVAILABLE");
+        if(!review.tag.empty()) {
+            ImGui::SameLine();
+            ImGui::TextUnformatted(review.tag.c_str());
+        }
+        ImGui::Separator();
+        ImGui::TextColored(kDim,"RELEASE NOTES");
+        ImGui::BeginChild("##changes",{0,-ImGui::GetFrameHeightWithSpacing()-em*.7f},
+                          ImGuiChildFlags_None,ImGuiWindowFlags_NoNavInputs);
+        if(opening) ImGui::SetScrollY(0);
+        auto pressed=[](ImGuiKey key){return ImGui::IsKeyPressed(key);};
+        int scroll=int(pressed(ImGuiKey_DownArrow) || pressed(ImGuiKey_GamepadDpadDown))-
+                   int(pressed(ImGuiKey_UpArrow) || pressed(ImGuiKey_GamepadDpadUp));
+        if(scroll) ImGui::SetScrollY(ImGui::GetScrollY()+scroll*em*3);
+        ImGui::PushTextWrapPos(0);
+        if(!review.ready) ImGui::TextUnformatted("Loading release notes...");
+        // GitHub's plain-text view separates headings from lists by a blank line.
+        std::string_view body=review.notes;
+        while(!body.empty()) {
+            auto end=body.find('\n');
+            auto line=body.substr(0,end);
+            if(!line.empty() && line.back()=='\r') line.remove_suffix(1);
+            body.remove_prefix(end==body.npos?body.size():end+1);
+            if(line.empty()) continue;
+            bool heading=line.size()<55 && !body.empty() && (body.front()=='\r' || body.front()=='\n');
+            if(heading) ImGui::PushStyleColor(ImGuiCol_Text,kHeading);
+            ImGui::TextUnformatted(line.data(),line.data()+line.size());
+            if(heading) ImGui::PopStyleColor();
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::EndChild();
+        ImGui::Separator();
+        ImGui::Dummy({0,em*.2f});
+        const float available=ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x;
+        if(opening) ImGui::SetKeyboardFocusHere();
+        if(ImGui::Button("LATER",{available*.32f,0}) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false))
+            updates::closeReview();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!review.ready);
+        if(ImGui::Button("DOWNLOAD AND INSTALL",{available*.68f,0})) updates::closeReview(true);
+        ImGui::EndDisabled();
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(int(std::size(kPanelColors)));
+}
+
 void DrawPanel() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     float em = ImGui::GetFontSize();
@@ -1010,7 +1077,7 @@ void rows::Defaults(int page) { RestoreDefaults(page); }
 
 bool rows::Enabled(const Row& row) { return row.kind != Kind::Value || !Greyed(row.id); }
 
-bool MenuOpen() { return g_open.load(std::memory_order_relaxed) || reconnectPanel.load(); }
+bool MenuOpen() { return g_open.load(std::memory_order_relaxed) || reconnectPanel.load() || updates::reviewing(); }
 
 bool ReconnectInput(bool confirm,bool dismiss,bool reopen) {
     if(reopen) reopenPressed=true;
@@ -1028,6 +1095,7 @@ void ToggleTextureReplacement() {
 }
 
 void ToggleMenu() {
+    if(updates::reviewing()) {updates::closeReview();return;}
     if(ReconnectInput(false,true)) return;
     bool open = !MenuOpen();
     g_open.store(open, std::memory_order_relaxed);
@@ -1143,6 +1211,7 @@ void DrawUi(double fps) {
         linkHud=notice;
     }
     if(reconnectPanel.load()) return;
+    if(updates::reviewing()) return DrawUpdateReview();
     DrawSquadChat(io.DisplaySize);
     if (MenuOpen()) {
         PollCapture();

@@ -5,6 +5,9 @@
 #include <bcrypt.h>
 #include <winhttp.h>
 #include <array>
+#include <atomic>
+#include <mutex>
+#include <nlohmann/json.hpp>
 #include <chrono>
 #include <filesystem>
 #include <future>
@@ -28,17 +31,18 @@ struct Result {
 // Signed release ZIPs start with two stored entries without extra fields.
 // Read only their prefix, even if a redirect or proxy ignores Range.
 constexpr size_t manifestOffset=30+10, exeHeader=manifestOffset+100, exeOffset=exeHeader+30+9;
-Bytes fetch(size_t limit) {
+constexpr auto latest=L"/Nobbie248/BLACK-XBERecomp-Online/releases/latest/download/BLACK.zip";
+Bytes fetch(size_t limit,const wchar_t* path=latest,bool metadata=false) {
     Handle session(WinHttpOpen(L"BLACK-Updater/1",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0),WinHttpCloseHandle);
     if(!session || !WinHttpSetTimeouts(session.get(),5000,8000,8000,15000)) return {};
-    Handle host(WinHttpConnect(session.get(),L"github.com",443,0),WinHttpCloseHandle);
+    Handle host(WinHttpConnect(session.get(),metadata?L"api.github.com":L"github.com",443,0),WinHttpCloseHandle);
     if(!host) return {};
-    std::wstring path=L"/Nobbie248/BLACK-XBERecomp-Online/releases/latest/download/BLACK.zip";
-    auto range=L"Range: bytes=0-"+std::to_wstring(limit-1)+L"\r\n";
-    Handle request(WinHttpOpenRequest(host.get(),L"GET",path.c_str(),nullptr,nullptr,nullptr,
+    std::wstring headers=metadata?L"Accept: application/vnd.github.text+json\r\n":
+        L"Range: bytes=0-"+std::to_wstring(limit-1)+L"\r\n";
+    Handle request(WinHttpOpenRequest(host.get(),L"GET",path,nullptr,nullptr,nullptr,
         WINHTTP_FLAG_SECURE|WINHTTP_FLAG_REFRESH),WinHttpCloseHandle);
-    if(!request || !WinHttpSendRequest(request.get(),range.c_str(),DWORD(range.size()),nullptr,0,0,0) ||
+    if(!request || !WinHttpSendRequest(request.get(),headers.c_str(),DWORD(headers.size()),nullptr,0,0,0) ||
        !WinHttpReceiveResponse(request.get(),nullptr)) return {};
     DWORD status=0,size=sizeof(status);
     if(!WinHttpQueryHeaders(request.get(),WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
@@ -48,10 +52,11 @@ Bytes fetch(size_t limit) {
     DWORD count;
     while(data.size()<limit) {
         auto left=limit-data.size();
-        if(!WinHttpReadData(request.get(),block,DWORD(left<sizeof(block)?left:sizeof(block)),&count) || !count)return {};
+        if(!WinHttpReadData(request.get(),block,DWORD(left<sizeof(block)?left:sizeof(block)),&count))return {};
+        if(!count) return metadata?data:Bytes{};
         data.insert(data.end(),block,block+count);
     }
-    return data;
+    return metadata?Bytes{}:data;
 }
 
 // Signed little-endian release number and EXE SHA-256, then raw P-256 signature.
@@ -92,6 +97,27 @@ Result inspect(const Bytes& zip) {
     return release;
 }
 
+Review readNotes(const Result& release) {
+    // Only show notes for the signed build we offered, even if latest changed.
+    // The API never supplies the installation URL or the expected hash.
+    Review fallback{"","Release notes are unavailable. You can try again later.",true};
+    auto data=fetch(256*1024,L"/repos/Nobbie248/BLACK-XBERecomp-Online/releases/latest",true);
+    auto json=nlohmann::json::parse(data,nullptr,false);
+    if(!json.is_object() || !json.contains("tag_name") || !json["tag_name"].is_string()) return fallback;
+    auto tag=json["tag_name"].get<std::string>();
+    if(tag.empty() || tag.size()>40 || tag.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-")!=std::string::npos)
+        return fallback;
+    auto path=L"/Nobbie248/BLACK-XBERecomp-Online/releases/download/"+std::wstring(tag.begin(),tag.end())+L"/BLACK.zip";
+    auto tagged=inspect(fetch(exeOffset,path.c_str()));
+    if(tagged.state!=Available || tagged.digest!=release.digest || tagged.exeSize!=release.exeSize) return fallback;
+    for(auto field:{"body_text","body"}) {
+        if(!json.contains(field) || !json[field].is_string()) continue;
+        auto notes=json[field].get<std::string>();
+        if(notes.find_first_not_of(" \r\n\t")!=std::string::npos) return {tag,notes,true};
+    }
+    return {tag,"No release notes were published for this update.",true};
+}
+
 bool unpack(const Bytes& zip,const Result& release,Bytes& data) {
     auto current=inspect(zip);
     if(current.state!=Available || current.digest!=release.digest ||
@@ -128,31 +154,76 @@ Result install(Result release) {
     DeleteFileW(temp.c_str());
     return {Busy};
 }
+
+// The Flash menu owns the jobs. The renderer and window procedure only
+// read the review or return the player's choice.
+std::atomic<bool> reviewOpen=false;
+std::mutex reviewLock;
+Review review;
+bool installRequested=false;
+}
+
+bool reviewing() { return reviewOpen.load(); }
+
+Review details() {
+    std::lock_guard lock(reviewLock);
+    return review;
+}
+
+void closeReview(bool download) {
+    std::lock_guard lock(reviewLock);
+    if(reviewOpen.exchange(false)) installRequested=download && review.ready;
 }
 
 const char* label(bool confirm) {
     static Result result{Idle};
     static std::future<Result> job;
+    static std::future<Review> notes;
     static ULONGLONG until=0;
-    if(job.valid() && job.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+    static bool first=true, silent=false;
+    using namespace std::chrono_literals;
+    if(job.valid() && job.wait_for(0s)==std::future_status::ready) {
         try {result=job.get();} catch(...) {result={};}
+        if(silent && result.state!=Available) result={Idle};
+        silent=false;
         until=GetTickCount64()+6000;
         confirm=false;
     }
-    if(!job.valid() && result.state!=Installed) {
+    if(notes.valid() && notes.wait_for(0s)==std::future_status::ready) {
+        std::lock_guard lock(reviewLock);
+        try {review=notes.get();} catch(...) {review={"","Release notes are unavailable.",true};}
+    }
+    if(job.valid() && confirm) silent=false;
+    if(!job.valid() && result.state!=Installed && !reviewing()) {
         if(result.state!=Available && GetTickCount64()>until) result={Idle};
-        if(confirm) {
-            bool update=result.state==Available;
+        bool update=false;
+        if(result.state==Available) {
+            std::lock_guard lock(reviewLock);
+            update=installRequested;
+            installRequested=false;
+            if(update) review={};
+            if(!update && confirm) {
+                if(!notes.valid() && review.tag.empty()) {
+                    review={};
+                    try {notes=std::async(std::launch::async,readNotes,result);}
+                    catch(...) {review={"","Release notes are unavailable.",true};}
+                }
+                reviewOpen=true;
+            }
+        }
+        if(first || update || (confirm && result.state!=Available)) {
+            silent=first && !confirm;
+            first=false;
             try {
                 job=std::async(std::launch::async,[update,release=result]{
                     return update?install(release):inspect(fetch(exeOffset));
                 });
                 result.state=update?Installing:Checking;
-            } catch(...) {result={};until=GetTickCount64()+6000;}
+            } catch(...) {result={};silent=false;until=GetTickCount64()+6000;}
         }
     }
-    constexpr const char* labels[]={"CHECK FOR UPDATES","CHECKING...","UP TO DATE","INSTALL UPDATE",
+    constexpr const char* labels[]={"CHECK FOR UPDATES","CHECKING...","UP TO DATE","NEW UPDATE AVAILABLE",
         "INSTALLING...","RESTART GAME","UPDATE FAILED","INSTALL FAILED","RESTORE COMPILER"};
-    return labels[result.state];
+    return labels[silent?Idle:result.state];
 }
 }

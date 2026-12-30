@@ -1292,7 +1292,7 @@ void ExitMenu(X86Context& ctx, uint8_t*) {
     // TextAnim creates the co-op rows. Consume input even on frames where
     // Tick cannot access Flash yet. NativeLobby clears autoLobby on focus.
     auto page=static_cast<const char*>(HostPtr(ui+kPageName));
-    if(autoLobby && FindTitleMenu(page)) W32(ui+kMenuInput,kNoInput);
+    if((autoLobby || updates::reviewing()) && FindTitleMenu(page)) W32(ui+kMenuInput,kNoInput);
     // This mode has no single-player profile slot to save. Only redirect
     // the post-results save question. Never answer a storage dialog.
     if(coop::againstAllOdds() && briefing>=0 && nativeResult && R32(ui+kPageAsked)==1 &&
@@ -1305,7 +1305,7 @@ void ExitMenu(X86Context& ctx, uint8_t*) {
        R32(ui+kPageAsked)==1 && HasPrefix(static_cast<const char*>(HostPtr(ui+kPageName)),"blacktitlemenu2") &&
        HasPrefix(static_cast<const char*>(HostPtr(ui+kTargetPage)),"Difficulty"))
         std::memcpy(HostPtr(ui+kTargetPage),"MissionModeSelect",sizeof("MissionModeSelect"));
-    if(lobbyOpen && !launchUntil && briefing<0 && R32(ui+kPageAsked)==1 &&
+    if((updates::reviewing() || (lobbyOpen && !launchUntil && briefing<0)) && R32(ui+kPageAsked)==1 &&
        FindTitleMenu(static_cast<const char*>(HostPtr(ui+kPageName))) &&
        HasPrefix(static_cast<const char*>(HostPtr(ui+kTargetPage)),"FMVPlayer")) {
         W32(ui+kPageAsked,0);

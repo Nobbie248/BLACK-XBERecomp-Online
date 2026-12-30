@@ -68,6 +68,14 @@ add_xbe_image(Black default.xbe game.toml ${GAME_PARTITIONS} game)
 include(tools/online.cmake)
 include(tools/integrity.cmake)
 target_link_libraries(Black PRIVATE winhttp)
+# GitHub release metadata is display-only. Keep the parser local to the updater.
+include(FetchContent)
+FetchContent_Declare(black_json
+    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+    URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
+    SOURCE_SUBDIR unused)
+FetchContent_MakeAvailable(black_json)
+set_property(SOURCE src/common/updates.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${black_json_SOURCE_DIR}/include")
 
 # build_info.h for the version resource, rewritten only when the commit changes
 find_package(Git QUIET)
