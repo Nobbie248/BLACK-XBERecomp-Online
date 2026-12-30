@@ -650,6 +650,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
     auto input=InputTaken(ui)?R32(ui+kMenuInput):0;
     auto now=GetTickCount64();
     if(launchUntil>now) {
+        W32(ui+kMenuInput,kNoInput);
         if(now>=pressAt && InputTaken(ui) && !R32(ui+kPageLeaving)) {
             flash::Focus(ctx,Member(ctx,root,title.first));
             W32(ui+kMenuInput,kInputConfirm);
@@ -800,7 +801,6 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
     if(state==S::Launch) {
         ApplyHostDifficulty();
         briefing=LobbyBriefing();
-        if(host) coop::queueMission();
         launchUntil=now+20000;
         pressAt=now+250;
         flash::Focus(ctx,Member(ctx,root,title.first));
@@ -953,9 +953,13 @@ void Tick(X86Context& ctx, uint32_t ui) {
     const char* page = static_cast<const char*>(HostPtr(ui + kPageName));
     bool confirm = HasPrefix(page, kConfirmPage) && InFrontEnd();
     if (!confirm) g_confirm_ready = false;
-    if (R32(flash::kPlayerReady) != 1 || !R32(flash::kPlayer) || R32(ui + kPageReady) != kPageRunning) return;
-    uint32_t root = flash::Level(flash::kMenuLevel);
-    if (!root) return;
+    bool running=R32(flash::kPlayerReady)==1 && R32(flash::kPlayer) && R32(ui+kPageReady)==kPageRunning;
+    uint32_t root=running?flash::Level(flash::kMenuLevel):0;
+    if (!root) {
+        // Until the briefing can report readiness, no button may start it.
+        if(briefing>=0 && HasPrefix(page,"MissionModeSelect")) W32(ui+kMenuInput,kNoInput);
+        return;
+    }
     if(std::getenv("BLACK_TEST_PAD") && std::getenv("BLACK_COMBAT_TRACE")) {
         static std::string last;
         if(last!=page || R32(ui+kMenuInput)) {
@@ -1071,14 +1075,16 @@ void Tick(X86Context& ctx, uint32_t ui) {
         auto key=R32(ui+kMenuInput);
         bool back=open && key==kInputBack;
         // A late join follows an already playing host, who cannot confirm again.
-        bool joining=initial && coop::pendingJoin().mission;
+        bool joining=initial && coop::pendingJoin().late;
         unsigned map=R32(0x2ac320);
         open=open && map==unsigned(briefing);
         auto state=joining?coop::StartState::Launch:
             coop::nextLobby(open,open && key==kInputConfirm,map,initial,back);
+        if(state==coop::StartState::ReturnLobby && !initial) briefing=finishedMission;
         if(select) {
             if(state==coop::StartState::ReturnLobby) {
                 autoLobby=true;
+                lobbyOpen=false;
                 launchUntil=0;
                 W32(ui+kMenuInput,InputTaken(ui) && !R32(ui+kPageLeaving) &&
                     R32(ui+kPageAsked)!=1?kInputBack:kNoInput);
@@ -1282,6 +1288,11 @@ void ExitMenu(X86Context& ctx, uint8_t*) {
     // 0x124374 consumes pending page requests. Reject only attract movies
     // from the title while the co-op controls own it, before the fade starts.
     auto ui=ctx.ebp;
+    // On return from Results the stock Continue button is live before
+    // TextAnim creates the co-op rows. Consume input even on frames where
+    // Tick cannot access Flash yet. NativeLobby clears autoLobby on focus.
+    auto page=static_cast<const char*>(HostPtr(ui+kPageName));
+    if(autoLobby && FindTitleMenu(page)) W32(ui+kMenuInput,kNoInput);
     // This mode has no single-player profile slot to save. Only redirect
     // the post-results save question. Never answer a storage dialog.
     if(coop::againstAllOdds() && briefing>=0 && nativeResult && R32(ui+kPageAsked)==1 &&

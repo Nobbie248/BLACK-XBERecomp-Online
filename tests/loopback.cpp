@@ -961,11 +961,13 @@ int main(int argc, char **argv) {
             assert(missionChoice()==0 && !upcoming && !h.localReady && !h.peerReady);
             assert(nextLobby(false,false,0,false)==StartState::ReturnLobby);
             assert(nextLobby(true,true,0,false)==StartState::ReturnLobby);
+            assert(!prepareMissionLoad()); // Continue during the title fade
             assert(titleLobby(true,true)==StartState::Waiting); // guest still saving
             h.peerReady=16;
             assert(titleLobby(true,true)==StartState::Starting);
             h.peerReady=80;h.peerPage=1;
             assert(titleLobby(true,false)==StartState::Launch && !nextState && !progress.level);
+            assert(!prepareMissionLoad()); // lobby ack alone isn't a map commit
             slot=2;progress={55,7};
             beginResults(0,true); // host verdict overrides a differing local tally
             h.campaignAt=Clock::now();h.campaign.next=ReturnLobby;
@@ -973,9 +975,17 @@ int main(int argc, char **argv) {
             assert(nextLobby(true,true,1,false)==StartState::Waiting);
             h.campaign.progress=progress;
             assert(nextLobby(true,false,1,false)==StartState::ReturnLobby);
+            assert(!prepareMissionLoad() && !pendingJoin().mission);
             h.peerReady=48;
             assert(titleLobby(true,false)==StartState::Launch && !nextState);
             assert(nextLobby(true,false,0,true)==StartState::Waiting);
+            assert(!prepareMissionLoad());
+            h.campaign.next=AtSelect|InitialSelect|AllHere|Commit|(2u<<8);
+            assert(nextLobby(true,true,0,true)==StartState::Waiting && !prepareMissionLoad());
+            h.campaign.next=AtSelect|InitialSelect|AllHere|Commit|(1u<<8);
+            assert(nextLobby(true,false,0,true)==StartState::Launch);
+            assert(prepareMissionLoad() && pendingJoin().mission==1);
+            finishJoin();
             for(auto& l:links) l.reset();
             slot=0;participants=nextState=0;progress={};needHostMap=false;
             puts("PASS side-objective failure returns squad to lobby and waits for saves before retry");
@@ -1026,11 +1036,13 @@ int main(int argc, char **argv) {
                 assert(nextLobby(true,true,dest,false)==StartState::Waiting);
                 links[2]->campaign.progress=progress;
                 assert(nextLobby(true,true,dest,false)==StartState::Starting);
+                assert(!prepareMissionLoad() && takeMission()==-1);
                 for(auto& l:links) {
                     l->campaign.next=page|Commit;
                     l->campaign.items[0]=startTicket;
                 }
                 assert(nextLobby(true,false,dest,false)==StartState::Launch);
+                assert(prepareMissionLoad() && takeMission()==int(missionMaps[dest]));
                 auto flags=sessionFlags();
                 slot=2;sessionSkill=1;silver=false;
                 readSessionFlags(flags);

@@ -4007,9 +4007,19 @@ X86_FUNC(sub_001B2BC0) {
     encounterNode=previous;
     permit=prior;
 }
-// Consume the host selection once. Normal campaign advancement stays native.
+// Consume the committed briefing once, including post-Results launches.
 X86_EXTERN_FUNC(__imp__sub_001EDC90);
 X86_FUNC(sub_001EDC90) {
+    if(coop::seat()>1 && !attempt && std::getenv("BLACK_TEST_PAD") &&
+       std::getenv("BLACK_TEST_LATE_ORBIT") && !coop::pendingJoin().late &&
+       coop::titleLobby(true,true)!=coop::StartState::Launch){
+        ctx.eax=0;ctx.esp+=8;return;
+    }
+    if(coop::seat() && !coop::prepareMissionLoad()) {
+        ctx.eax=0;
+        ctx.esp+=8;
+        return;
+    }
     if(coop::seat()==1 && R32(kGame)) {
         int map=coop::takeMission();
         if(map>=0) {
@@ -4039,16 +4049,6 @@ X86_FUNC(sub_001EDC90) {
                 G<uint8_t>(R32(kGame)+0x2020d)=1;
             }
         }
-    }
-    if(coop::seat()>1 && !attempt && std::getenv("BLACK_TEST_PAD") &&
-       std::getenv("BLACK_TEST_LATE_ORBIT") && !coop::pendingJoin().late &&
-       coop::titleLobby(true,true)!=coop::StartState::Launch){
-        ctx.eax=0;ctx.esp+=8;return;
-    }
-    if(coop::seat()>1 && !coop::prepareMissionLoad()) {
-        ctx.eax=0;
-        ctx.esp+=8;
-        return;
     }
     auto join=coop::pendingJoin();
     if(join.mission && R32(kGame) && (G<uint8_t>(R32(kGame)+0x2020c)!=join.mission-1 ||

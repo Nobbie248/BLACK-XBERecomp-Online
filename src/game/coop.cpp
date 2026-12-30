@@ -396,6 +396,9 @@ void setPausePage(bool open) { pauseOpen=open && !endScreen(); }
 bool pausePage() { return pauseOpen.load(); }
 static bool needHostMap=false, mapLocked=false;
 static unsigned committedMission=0;
+// Keep the loader closed across Results, saves and the title lobby.
+// Readiness packets expire during movies, so track authorization separately.
+static bool awaitingBriefing=false;
 static bool playable(const CampaignPacket& packet) {
     // Wire IDs are internal level IDs plus one. Town is 6, Foundry is 4.
     return packet.mission>=1 && packet.mission!=3 && packet.mission<=9 &&
@@ -1839,6 +1842,9 @@ void beginResults(unsigned mission,bool passed){
     // Retire the previous launch before anyone can acknowledge another one.
     // Keep the attempt identity while teammates finish their own save prompts.
     clearStart();
+    awaitingBriefing=true;
+    queued=-1;
+    committedMission=0;
     nextState=upcoming=0;
     entryMap={};
     for(auto& l:links) if(l){
@@ -2323,7 +2329,7 @@ bool begin(bool host, uint32_t address, uint32_t room, int guest, Route route,un
     joining={};
     session=(unsigned(Clock::now().time_since_epoch().count())&0x3fffffu)|1u;
     committedMission=0; pauseOpen=false; needHostMap=!host; mapLocked=false;
-    choice=0;queued=-1;
+    choice=0;queued=-1;awaitingBriefing=false;
 #ifdef BLACK_ONLINE
     if(route==Route::Server) online::start(host,guest);
 #endif
@@ -2359,7 +2365,7 @@ void leave() {
     joining={};
     clearBackup();
     removedByHost=banNotice=false;roomBans.clear();kickedSessions.clear();
-    resetChat();queued=-1;
+    resetChat();queued=-1;awaitingBriefing=false;
     slot = 0;
     lanHost.release();
     discovery={};
@@ -3531,8 +3537,15 @@ StartState nextLobby(bool open,bool start,unsigned map,bool initial,bool back) {
     unsigned priorAttempt=entryMap.page?entryMap.attempt:progress.attempt;
     unsigned page=AtSelect|(initial?unsigned(InitialSelect):0u)|((map+1)<<8);
     bool host=slot==1;
-    if((nextState&Commit) && (nextState&~(Commit|AllHere))==page && !awaitingSeats)
+    auto launch=[&] {
+        // Pin the same internal map on both sides, even if the profile
+        // selected a different unlock while moving through the frontend.
+        if(host) queued=int(missionMaps[map]);
+        awaitingBriefing=false;
         return StartState::Launch;
+    };
+    if((nextState&Commit) && (nextState&~(Commit|AllHere))==page && !awaitingSeats)
+        return launch();
     if(!host){
         // The final commit may have expired before the native page took
         // input. A live host already playing this map is also proof of launch.
@@ -3547,7 +3560,7 @@ StartState nextLobby(bool open,bool start,unsigned map,bool initial,bool back) {
             committedMission=packet.mission;
             needHostMap=true;mapLocked=false;
             nextState=page|Commit;
-            return StartState::Launch;
+            return launch();
         }
     }
     unsigned present=host?lobbyMembers():0;
@@ -3581,7 +3594,7 @@ StartState nextLobby(bool open,bool start,unsigned map,bool initial,bool back) {
     if(host && awaitingSeats){
         if((confirmedSeats&peers)!=peers) return StartState::Starting;
         awaitingSeats=false;
-        return StartState::Launch;
+        return launch();
     }
     unsigned before=nextState;
     nextState=page;
@@ -3606,7 +3619,7 @@ StartState nextLobby(bool open,bool start,unsigned map,bool initial,bool back) {
         pump({},now);
     }
     if(awaitingSeats) return StartState::Starting;
-    if(nextState&Commit) return StartState::Launch;
+    if(nextState&Commit) return launch();
     return ready?StartState::Ready:StartState::Waiting;
 }
 // Title-only handshake. The guest opts in by staying on the co-op page.
@@ -3641,6 +3654,7 @@ StartState titleLobby(bool open,bool start) {
             set(*links[i],ready | (launch && (present&(1u<<i))?request:0));
         if(launch && allReady && allAck) {
             participants=present;
+            awaitingBriefing=true;
             // Don't advertise the previous attempt as an initial map commit.
             if(nextState==ReturnLobby) progress={};
             clearStart();nextState=0;
@@ -3672,6 +3686,7 @@ StartState titleLobby(bool open,bool start) {
         set(host,ready);
         if(flags==Between || !packet.progress.level || !packet.progress.attempt)
             return StartState::Waiting;
+        awaitingBriefing=true;
         entryMap={page,packet.progress.level,packet.progress.attempt};
         nextState=0;
         joining={};needHostMap=true;mapLocked=false;committedMission=0;
@@ -3683,6 +3698,7 @@ StartState titleLobby(bool open,bool start) {
         set(host,0);
         if(!start) return (packet.returning&1) ? StartState::Rejoin : StartState::Join;
         needHostMap=true; mapLocked=false;
+        awaitingBriefing=false;
         joining={packet.mission,packet.progress.attempt,packet.progress.level,true};
         return StartState::Launch;
     }
@@ -3690,6 +3706,8 @@ StartState titleLobby(bool open,bool start) {
     if(connected && (host.peerReady&request) && host.peerPage) {
         if(nextState==ReturnLobby) { nextState=0;progress={}; }
         choice=host.peerPage-1;
+        awaitingBriefing=true;
+        joining={};committedMission=0;
         needHostMap=true; mapLocked=false;
         set(host,ready|ack);
         pump({},now);
@@ -3704,6 +3722,7 @@ StartState titleLobby(bool open,bool start) {
 // join still needs a fresh host world because it never saw a briefing commit.
 bool prepareMissionLoad() {
     std::lock_guard lock(gate);
+    if(slot && awaitingBriefing) return false;
     if(slot<2 || !needHostMap || mapLocked) return true;
     auto now=Clock::now();
     if(now-links[0]->frame>std::chrono::milliseconds(30)) pump({},now);
