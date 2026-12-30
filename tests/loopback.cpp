@@ -863,6 +863,50 @@ int main(int argc, char **argv) {
             puts("PASS P4 can request the second Bridge encounter without replaying the first");
         }
         {
+            // Foundry handoff. P2 holds an enemy after its script released
+            // it on P1. The larger fight packets never reach P2.
+            slot=1;owner=1;areaId=0x303;areaMask=3;
+            constexpr Encounter actor{0xdb80be7c,0xdb80be7c,1,0};
+            Encounter live[EnemyCount]{};
+            live[63]=actor;
+            publishEncounters(live);
+            auto full=encounters;
+            live[63]={};
+            publishEncounters(live);
+            auto empty=encounters;
+            assert(full.entries[63].spawn && !empty.entries[63].spawn);
+            slot=2;links[0]=std::make_unique<Link>();
+            auto& l=*links[0];
+            l.live=true;l.last=Clock::now();
+            MissingEnemy missing{};
+            auto sample=[&](EncounterPacket list,int ms) {
+                list.magic=0x434b4c42;
+                l.incomingEncounters=list;
+                l.encounterAt=Clock::now()+std::chrono::milliseconds(ms);
+                return missing.expired(actor);
+            };
+            Fight f{};
+            assert(!readFight(f));
+            assert(!sample(empty,-400));
+            assert(!sample(full,-200)); // reappeared before expiry
+            assert(!sample(empty,-100));
+            assert(!missing.expired(actor)); // same packet
+            assert(!sample(empty,-800)); // no updates
+            auto wrong=empty; wrong.area+=2;
+            assert(!sample(wrong,-50) && missing.first==Clock::time_point{});
+            wrong=empty; ++wrong.attempt;
+            assert(!sample(wrong,-50) && missing.first==Clock::time_point{});
+            wrong=empty; ++wrong.controller;
+            assert(!sample(wrong,-50) && missing.first==Clock::time_point{});
+            // Backdate a previously observed packet, then confirm at 300 and 600ms.
+            missing.first=missing.last=Clock::now()-std::chrono::milliseconds(600);
+            full.entries[63].wave=2;
+            assert(!sample(full,-300) && sample(full,0));
+            assert(!sample(empty,-900) && !sample(empty,0));
+            links[0].reset();slot=0;areaId=0;areaMask=15;encounters={};
+            puts("PASS Foundry replica expiry without fight packets, stale area, attempt, controller and wave checks");
+        }
+        {
             // Foundry uses separate nodes with a null default soldier ID.
             constexpr unsigned a=0xdb80be7c,b=0xdb80b2bf;
             static_assert(soldierKey(0,a)==a && soldierKey(0,b)==b);

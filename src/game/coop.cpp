@@ -168,13 +168,14 @@ static Cast cast{};
 struct EncounterPacket {
     uint32_t magic,room,sequence;
     Encounter entries[EnemyCount];
+    uint32_t area,attempt,controller;
 };
-static_assert(sizeof(EncounterPacket)<sizeof(Packet));
+static_assert(sizeof(EncounterPacket)<=EosLimit);
 static EncounterPacket encounters{};
 static Clock::time_point requestedAt[EnemyCount];
 static void releaseEncounter(uint32_t key) {
     for(auto& e:encounters.entries)
-        if(e.node && (e.spawn^(e.wave*0x9e3779b9u))==key) e={};
+        if(e.spawn && (e.spawn^(e.wave*0x9e3779b9u))==key) e={};
 }
 struct BonesPacket { uint32_t magic,room,sequence,index; Skeleton pose; };
 static_assert(sizeof(BonesPacket)<sizeof(Packet));
@@ -1066,7 +1067,10 @@ struct Link {
                 EncounterPacket list=encounters;
                 list.magic=simulator?0x434b4c42:0x444b4c42;
                 list.room=room; list.sequence=out.sequence;
-                bool needed=simulator;
+                // Only a complete pass over the current owner's native soldiers
+                // can establish absence. Startup and takeover clear this stamp.
+                bool needed=simulator && list.area && list.area==areaId &&
+                    list.attempt==progress.attempt && list.controller==unsigned(slot.load());
                 if(!simulator) for(unsigned i=0;i<EnemyCount;i++) {
                     if(now-requestedAt[i]>std::chrono::seconds(2)) list.entries[i]={};
                     needed|=list.entries[i].node!=0;
@@ -1451,6 +1455,14 @@ struct Link {
                         rememberDrop(page.drop,false);
                 }
                 continue;
+            }
+            if(n==sizeof(EncounterPacket) && in.magic==0x434b4c42) {
+                EncounterPacket list;
+                std::memcpy(&list,&in,sizeof(list));
+                // The host can forward a remote area's roster without loading it.
+                if(!list.area || list.area!=(hosting?area:areaId) ||
+                   list.controller!=(hosting?assigned:unsigned(enemyOwner())) ||
+                   list.attempt!=progress.attempt) continue;
             }
             bool enemyPacket=(n==sizeof(LootPacket) && in.magic==0x4c424c4b) ||
                 (n==sizeof(EncounterPacket) && in.magic==0x434b4c42) ||
@@ -2578,6 +2590,14 @@ void authorize(unsigned index,Encounter value) {
     std::lock_guard lock(gate);
     if(controlsEnemies() && index<EnemyCount) encounters.entries[index]=value;
 }
+void publishEncounters(const Encounter (&live)[EnemyCount]) {
+    std::lock_guard lock(gate);
+    if(!controlsEnemies() || !areaId) return;
+    std::copy_n(live,EnemyCount,encounters.entries);
+    encounters.area=areaId;
+    encounters.attempt=progress.attempt;
+    encounters.controller=slot.load();
+}
 void requestEncounter(Encounter value) {
     std::lock_guard lock(gate);
     if(!slot || controlsEnemies()) return;
@@ -2626,6 +2646,31 @@ bool encounter(uint32_t node,Encounter& value,const std::function<bool(const Enc
     for(auto& e:links[enemyLink()]->incomingEncounters.entries)
         if(e.node==node && e.spawn && e.wave<1000000 && (!accept || accept(e))) {value=e;break;}
     return true;
+}
+// Use reception times, never render ticks. Re-reading a single empty
+// roster or losing contact must not remove an enemy.
+bool MissingEnemy::expired(const Encounter& actor) {
+    std::lock_guard lock(gate);
+    auto* link=links[enemyLink()].get();
+    auto now=Clock::now();
+    if(slot && enemyOwner() && !controlsEnemies() && link && link->active(now) &&
+       now-link->encounterAt<=std::chrono::milliseconds(500)) {
+        auto& list=link->incomingEncounters;
+        if(list.magic==0x434b4c42 && list.area && list.area==areaId &&
+           list.attempt==progress.attempt && list.controller==unsigned(enemyOwner())) {
+            for(auto& e:list.entries) if(e.node==actor.node && e.spawn==actor.spawn && e.wave==actor.wave) {
+                *this={};
+                return false;
+            }
+            auto at=link->encounterAt;
+            if(!first.time_since_epoch().count() || at<last || at-last>std::chrono::milliseconds(500))
+                first=at;
+            last=at;
+            return last-first>=std::chrono::milliseconds(500);
+        }
+    }
+    *this={};
+    return false;
 }
 void checkLiving(uint32_t (&keys)[EnemyCount]) {
     std::lock_guard lock(gate);

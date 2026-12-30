@@ -444,7 +444,7 @@ struct MissionEnemy {
     uint32_t rocketTarget=0;
     std::chrono::steady_clock::time_point rocketSince{},rocketSeen{},lastRocket{};
     uint32_t spawn=0,wave=0,node=0,spawnHigh=0;
-    std::chrono::steady_clock::time_point absent{};
+    coop::MissingEnemy absent{};
 };
 static MissionEnemy mission[coop::EnemyCount]{};
 // Suppress only the single-target action that closes the passage.
@@ -1237,15 +1237,7 @@ void CoopLife(X86Context ctx,coop::Pose& pose) {
             if(area!=lastArea || owner!=lastOwner) {
                 combatLog("area %x controller P%d local P%d\n",area,owner,coop::seat());
                 ResetAreaEvents();
-                // A surviving actor in the shared streaming unit needs its
-                // authorization republished when either slot rotates.
-                if(owner==coop::seat()) {
-                    for(unsigned j=0;j<coop::EnemyCount;j++) {
-                        auto& e=mission[j];
-                        if(!e.node || e.killed || TrackedEnemy(e.actor)!=&e || R32(e.actor+0x384)) continue;
-                        coop::authorize(j,{e.node,e.spawn,e.wave,e.spawnHigh});
-                    }
-                }
+                for(auto& e:mission) e.absent={};
                 lastArea=area;
                 lastOwner=owner;
             }
@@ -1424,12 +1416,12 @@ bool coopPlayerHit(uint32_t shooter,uint32_t victim) {
 template<class Handler>
 static void EnemyDamage(X86Context& ctx,uint8_t* base,Handler native) {
     auto actor=ctx.ecx;
-    coop::Fight f{};
-    if(coop::useAlly() && !coop::controlsEnemies() && coop::readFight(f)) if(auto e=TrackedEnemy(actor)) {
-        for(auto& aim:f.aim) if(aim.key==e->key && !R32(actor+0x384)) {
-            auto& hp=G<float>(actor+0x2f0);
-            auto saved=hp;
-            if(!(saved>0 && saved<=1000)) break;
+    // Replayed bullets still generate native impacts. A missing aim
+    // packet must never turn them into independent damage on a replica.
+    if(coop::useAlly() && !coop::controlsEnemies() && TrackedEnemy(actor) && !R32(actor+0x384)) {
+        auto& hp=G<float>(actor+0x2f0);
+        auto saved=hp;
+        if(saved>0 && saved<=1000) {
             hp=100000.f;
             native(ctx,base);
             hp=saved;
@@ -1440,6 +1432,9 @@ static void EnemyDamage(X86Context& ctx,uint8_t* base,Handler native) {
 }
 X86_EXTERN_FUNC(__imp__sub_001DF830);
 X86_FUNC(sub_001DF830) { EnemyDamage(ctx,base,__imp__sub_001DF830); }
+// An instant kill can bypass the temporary HP used for hit reactions.
+// Suppress only that victim's death while measuring or replaying a shot.
+static thread_local uint32_t previewVictim;
 X86_EXTERN_FUNC(__imp__sub_001E74B0);
 X86_FUNC(sub_001E74B0) {
     auto actor=ctx.ecx,source=R32(ctx.esp+24);
@@ -1487,12 +1482,16 @@ X86_FUNC(sub_001E74B0) {
         auto& hp=G<float>(actor+0x2f0);
         auto saved=hp;
         if(!(saved>0 && saved<=1000)) return __imp__sub_001E74B0(ctx,base);
+        auto previous=previewVictim;
+        previewVictim=actor;
         hp=100000.f;
         __imp__sub_001E74B0(ctx,base);
         float delta=100000.f-hp;
         hp=saved;
-        if(!coop::controlsEnemies() && delta>0 && delta<=100000) {
-            e->guestDamage+=std::min(delta,1000.f);
+        previewVictim=previous;
+        if(source==Player() && !coop::controlsEnemies() && delta>0 && delta<=100000) {
+            delta=std::min(delta,1000.f);
+            e->guestDamage+=delta;
             coop::publishEnemy(unsigned(e-mission),{e->key,{},e->guestDamage});
             combatLog("guest hit %x damage %.2f sum %.2f\n",e->key,delta,e->guestDamage);
         }
@@ -1505,7 +1504,7 @@ X86_FUNC(sub_001E74B0) {
 // Direct mission kills and lethal hits both reach the ragdoll factories.
 // The host event enters 205b20 from CallGuest, outside the local kill path.
 static bool WaitForHostDeath(uint32_t actor) {
-    if(!coop::useAlly() || coop::controlsEnemies()) return false;
+    if(!coop::useAlly() || (coop::controlsEnemies() && actor!=previewVictim)) return false;
     auto e=TrackedEnemy(actor);
     if(!e || R32(actor+0x384)) return false;
     auto& hp=G<float>(actor+0x2f0);
@@ -2914,11 +2913,17 @@ static void EnemyImpacts(X86Context ctx,const coop::Fight& f){
 }
 static void ApplyFight(X86Context ctx) {
     coop::Fight f{};
-    if(!coop::enemyOwner() || (!coop::controlsEnemies() && !coop::readFight(f))) return;
+    if(!coop::enemyOwner()) return;
     if(coop::controlsEnemies()) {
         EnemyImpacts(ctx,f);
-        for(auto& e:mission) if(e.key && !e.killed &&
-            (!TrackedEnemy(e.actor) || R32(e.actor+0x384))) Retire(e);
+        // Publish all live actors together, including scripted soldiers
+        // without a node and survivors of a streamed area handoff.
+        coop::Encounter live[coop::EnemyCount]{};
+        for(auto& e:mission) if(e.key && !e.killed) {
+            if(TrackedEnemy(e.actor)!=&e || R32(e.actor+0x384)) Retire(e);
+            else live[&e-mission]={e.node,e.spawn,e.wave,e.spawnHigh};
+        }
+        coop::publishEncounters(live);
         // Guest-to-host enemy slots carry cumulative hit damage by spawn.
         // Repeated or reordered snapshots cannot charge the same hit twice.
         coop::Combat hits{};
@@ -2980,6 +2985,9 @@ static void ApplyFight(X86Context ctx) {
             }
         }
     }
+    // Even if a combat packet is lost, reconcile the independent roster.
+    // readFight leaves the zero-initialized events untouched on timeout.
+    coop::readFight(f);
     // Process a recovered burst in host order, even across ring wrap.
     // A missing gun may still be loading. Leave that shot pending until
     // its record is ready or the host expires it from the snapshot.
@@ -3006,17 +3014,12 @@ static void ApplyFight(X86Context ctx) {
     }
     for(auto& e:mission) {
         auto a=e.actor;
-        if(!TrackedEnemy(a) || R32(a+0x384)) continue;
-        // The continuous host roster repairs a missed scripted release even
-        // after the finite event ring has wrapped. Never infer removal from silence.
+        if(TrackedEnemy(a)!=&e || R32(a+0x384)) continue;
+        bool expired=e.absent.expired({e.node,e.spawn,e.wave});
         coop::Encounter live{};
-        auto now=std::chrono::steady_clock::now();
-        bool missing=e.node && coop::encounter(e.node,live,[&](const coop::Encounter& item) {
+        if(authorityTest) coop::encounter(e.node,live,[&](const coop::Encounter& item) {
             return item.spawn==e.spawn && item.wave==e.wave;
-        }) && !live.spawn;
-        if(!missing) e.absent={};
-        else if(!e.absent.time_since_epoch().count()) e.absent=now;
-        bool expired=missing && now-e.absent>std::chrono::milliseconds(500);
+        });
         bool retired=coop::retiredEnemy(e.key);
         static bool dropped=false;
         if(authorityTest && e.key==0x5039cbd3) retired=false;
@@ -3029,11 +3032,13 @@ static void ApplyFight(X86Context ctx) {
         }
         if(!e.killed && R32(0x2d1980) && (retired || expired)) {
             if(expired) combatLog("roster release %x\n",e.key);
-            e.killed=true;
             auto call=ctx;
             // State 3 leaves the mesh and collision in the level. Release
             // through the same actor manager that recycles script exits.
             CallGuest(call,0x1da1a0,{R32(0x2d1980),a});
+            // A failed native release is still a live proxy. Retry on
+            // subsequent confirmation rather than permanently skipping it.
+            e.killed=R32(a+0x384)!=0 || R32(a+0x374)!=e.serial;
             combatLog("guest retire %x state %u\n",e.key,R32(a+0x384));
             continue;
         }

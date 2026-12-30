@@ -12,6 +12,8 @@ def run():
     parser.add_argument("--rtt", type=float, default=200, help="round trip in ms")
     parser.add_argument("--jitter", type=float, default=0, help="plus/minus ms each way")
     parser.add_argument("--seat",type=int,choices=(2,3,4),default=2)
+    parser.add_argument("--roster-only", action="store_true",
+                        help="Drop host fight and death repair packets to exercise roster recovery")
     opts = parser.parse_args()
     offset = 2*(opts.seat-2)
     if not 0 <= opts.jitter <= opts.rtt/2:
@@ -54,6 +56,9 @@ def run():
                     size, fragment = struct.unpack_from("<HH", data, 10)
                     pos = 16 + (size+31)//32
                     tag = data[pos:pos+4] if fragment == 0 else b""
+                if opts.roster_only and tag in (b"BLK7", b"2DUA"):
+                    totals[1] += 1
+                    continue
                 for i, kind in enumerate((b"BLKB", b"BLK8", b"BLKA")):
                     if tag == kind:
                         totals[4+i] += 1

@@ -224,6 +224,11 @@ constexpr uint32_t soldierKey(uint32_t spawn,uint32_t node) {return spawn?spawn:
 void recordWave(WaveProgress wave);
 WaveProgress waveProgress(uint32_t node,uint32_t spawn,unsigned* nextWave=nullptr);
 void authorize(unsigned index,Encounter value);
+void publishEncounters(const Encounter (&live)[EnemyCount]);
+struct MissingEnemy {
+    std::chrono::steady_clock::time_point first{},last{};
+    bool expired(const Encounter& actor);
+};
 void requestEncounter(Encounter value);
 // A fresh roster with no matching wave returns true with an empty value.
 bool encounter(uint32_t node,Encounter& value,const std::function<bool(const Encounter&)>& accept={});
