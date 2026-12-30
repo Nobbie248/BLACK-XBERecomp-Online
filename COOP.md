@@ -16,7 +16,15 @@ For Server builds, point the CMake variable `BLACK_EOS_SDK` at the Epic C SDK fo
 
 Choose **LAN > Direct IP** to join by the host’s IPv4 address when broadcast discovery is unavailable. Type the address and press Enter, or use Up/Down to cycle digits and dots, Left/Right to move and A to connect. Esc or B cancels. The game requests an open seat from the host and does not save the address.
 
-In **Server > Host Game** or **LAN > Host Game**, choose a difficulty (Easy, Normal, Hard or Black Ops) and a player limit (2–4 including the host), then select **Create Game**. Defaults are Normal and four players. You can start alone and friends can join during the mission. On the same local network, choose **LAN > Join Game** and select the host by name. The list updates automatically and shows up to 99 games. Both browsers show the mission, difficulty, player count and limit. **SW** beside the respawn limit shows whether Silver Weapons are enabled. **FF** shows the friendly fire setting. The host assigns an available guest slot. Esc or B returns to LAN.
+In **Server > Host Game** or **LAN > Host Game**, choose a difficulty (Easy, Normal, Hard, Black Ops or Against All Odds) and a player limit (2–4 including the host), then select **Create Game**. Defaults are Normal and four players. You can start alone and friends can join during the mission. On the same local network, choose **LAN > Join Game** and select the host by name. The list updates automatically and shows up to 99 games. Both browsers show the mission, difficulty, player count and limit. **SW** beside the respawn limit shows whether Silver Weapons are enabled. **FF** shows the friendly fire setting. The host assigns an available guest slot. Esc or B returns to LAN.
+
+## Against All Odds
+
+This co-op difficulty uses Black Ops enemies and objectives, Hard’s starting weapons and weapon pickups, and Normal’s health pack locations. Silver Weapons stays off unless the host turns it on.
+
+Players have 375 HP, half the health of Black Ops. Weapons and explosions deal their usual damage. One health pack fully heals you or a squadmate.
+
+Meet the Black Ops objective target to advance together. The host starts the next mission once everyone reaches the map. Missing the target returns the squad to the lobby with the same mission selected. After Gulag you can replay the finale. Against All Odds skips the post-mission save prompt and keeps its results out of your single-player Black Ops records.
 
 ## Silver weapons
 

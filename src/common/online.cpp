@@ -2,6 +2,7 @@
 // The game only exchanges bounded datagram queues and directory snapshots.
 #include "online.h"
 #include "coop_build.h"
+#include "../game/coop.h"
 #ifdef BLACK_EOS
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -180,7 +181,7 @@ struct DesktopRoom {
             CloseHandle(h);
             if(!r.time || GetTickCount64()-r.time>8000 || r.id[11] || r.name[12] ||
                r.limit<2 || r.limit>4 || !r.count || r.count>r.limit || r.map>=8 ||
-               r.lives>99 || r.rules>3 || r.skill>3 || r.ping>9999)continue;
+               r.lives>99 || r.rules>3 || r.skill>coop::AgainstAllOdds || r.ping>9999)continue;
             std::string id=r.id;
             if(id.size()!=11 || !id.starts_with("BLCK1") ||
                id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=std::string::npos)continue;
@@ -388,7 +389,7 @@ struct Details {
     }
     Listing row(){
         return {info->LobbyId,clean(get("title")),maps[number("mission",7)],info->MaxMembers-info->AvailableSlots+number("localPlayers",3),
-                number("lives",99),number("fire",1),number("ping",9999),number("skill",3),info->MaxMembers,get("build")==BLACK_COOP_BUILD,number("silver",1)!=0};
+                number("lives",99),number("fire",1),number("ping",9999),number("skill",coop::AgainstAllOdds),info->MaxMembers,get("build")==BLACK_COOP_BUILD,number("silver",1)!=0};
     }
 };
 void Service::enter(Task job){
@@ -500,7 +501,7 @@ void Service::refresh(){
         if(!room || room!=view.room)throw R::EOS_NotFound;
         // Migration preserves an existing session, even at the creation cap.
         hostSlot.acquire();
-        session={Task::Host,clean(d.get("title")),task.hidden,d.number("skill",3),
+        session={Task::Host,clean(d.get("title")),task.hidden,d.number("skill",coop::AgainstAllOdds),
                  d.info->MaxMembers,room};
         task=session;
         level=d.number("mission",7);lives=d.number("lives",99);fire=d.number("fire",1)!=0;silver=d.number("silver",1)!=0;

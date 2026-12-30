@@ -288,6 +288,7 @@ static std::atomic<bool> pauseOpen{}, ending{};
 static std::atomic<unsigned> choice{},limit{},used{};
 static std::atomic<unsigned> sessionSkill{1},sessionSeats{4};
 unsigned difficulty() {return sessionSkill.load();}
+bool againstAllOdds() {return seat()!=0 && difficulty()==AgainstAllOdds;}
 unsigned playerLimit() {return sessionSeats.load();}
 // Bit 23 follows the seven-bit respawn limit in a lobby hello. Use the
 // same session flags for late joins and the map between missions.
@@ -296,13 +297,17 @@ static std::atomic<bool> silver{};
 bool silverWeapons(){return silver.load();}
 void toggleSilverWeapons(){if(seat()==1) silver=!silver.load();}
 static unsigned sessionFlags() {
-    return (1u<<28) | (difficulty()<<24) | ((playerLimit()-2)<<26) |
+    // Bit 30 is unused in lobby hellos and campaign packets. Keep the
+    // native two-bit skill separate from the adjacent player limit.
+    auto skill=difficulty();
+    return (1u<<28) | (skill==AgainstAllOdds?1u<<30:0u) |
+           (nativeSkill(skill)<<24) | ((playerLimit()-2)<<26) |
            (silverWeapons()?SilverWeaponsBit:0u);
 }
 static void readSessionFlags(unsigned bits) {
     unsigned seats=2+((bits>>26)&3);
     if((bits&(1u<<28)) && seats<=4) {
-        sessionSkill=(bits>>24)&3;
+        sessionSkill=(bits&(1u<<30))?AgainstAllOdds:((bits>>24)&3);
         sessionSeats=seats;
         silver=(bits&SilverWeaponsBit)!=0;
     }
@@ -1945,7 +1950,7 @@ const std::vector<LanGame>& pollLan(std::string& status) {
         int n=recvfrom(b.sock,reinterpret_cast<char*>(&r),sizeof(r),0,reinterpret_cast<sockaddr*>(&from),&size);
         if(n==SOCKET_ERROR) break;
         if(n!=sizeof(r) || r.probe!=b.probe || r.rules>3 || r.kind!=LanReply || r.nonce!=b.nonce || !r.room || r.count<1 ||
-           r.capacity<2 || r.capacity>4 || r.difficulty>3 || r.count>r.capacity || r.respawns>99 || r.map>=8 || from.sin_port!=htons(basePort())) continue;
+           r.capacity<2 || r.capacity>4 || r.difficulty>AgainstAllOdds || r.count>r.capacity || r.respawns>99 || r.map>=8 || from.sin_port!=htons(basePort())) continue;
         auto address=from.sin_addr.s_addr;
         if(b.target) {
             if(b.target!=address) continue;
@@ -2234,7 +2239,7 @@ bool offset(int player, const float *f, float &x, float &z) {
     return true;
 }
 bool begin(bool host, uint32_t address, uint32_t room, int guest, Route route,unsigned skill,unsigned seats) {
-    if(skill>3 || seats<2 || seats>4 || guest>int(seats)) return false;
+    if(skill>AgainstAllOdds || seats<2 || seats>4 || guest>int(seats)) return false;
     std::lock_guard lock(gate);
     if (slot || guest < 2 || guest > 4)
         return false;
@@ -2330,9 +2335,11 @@ bool enabled() {
         // The automated multi-instance launcher is local to this machine.
         const char *key=std::getenv("BLACK_ROOM");
         auto number=std::getenv("BLACK_SLOT");
+        auto testSkill=std::getenv("BLACK_TEST_PAD")?std::getenv("BLACK_TEST_SKILL"):nullptr;
+        unsigned skill=testSkill && testSkill[0]>='0' && testSkill[0]<='4' && !testSkill[1]?unsigned(testSkill[0]-'0'):1;
         if(!key || !std::getenv("BLACK_LOCAL_PAIR") ||
            !begin(std::getenv("BLACK_HOST")!=nullptr,htonl(INADDR_LOOPBACK),
-                  std::strtoul(key,nullptr,10),number?std::atoi(number):2)) return false;
+                  std::strtoul(key,nullptr,10),number?std::atoi(number):2,Route::Lan,skill)) return false;
         // A lobby already committed the map for a simultaneous start. Let
         // the local harness exercise that path with a faster-loading guest.
         const char* early=std::getenv("BLACK_TEST_EARLY_GUEST");

@@ -422,6 +422,19 @@ static void combatLog(const char* fmt, ...) {
     va_end(args);
     std::fclose(file);
 }
+// The USA campaign uses these two guest data constants exclusively for
+// Hard/Black Ops player health. Keep spawn, checkpoint, healing and HUD
+// math in sync without rewriting damage from individual weapons.
+namespace game {
+void SetOddsHealth(bool active) {
+    static bool applied=false;
+    if(active==applied) return;
+    float cap=active?coop::OddsHealth:coop::BlackOpsHealth;
+    WriteFloat(0x2888a0,cap);
+    WriteFloat(0x295e44,1.f/cap);
+    applied=active;
+}
+}
 // The same native flag selects guns[_s].bin (including the third-person
 // attachments), first-person weapons, reserve refill and the HUD. Override
 // it only at mission load, without changing profile completion records.
@@ -431,6 +444,10 @@ void CoopWeaponBank(X86Context& ctx, uint8_t*) {
     combatLog("weapon bank map %u profile %u squad %u\n",
               G<uint8_t>(ctx.ebp+0x5aec),silver,unsigned(coop::silverWeapons()));
     silver=coop::silverWeapons();
+    // Hard and BLACK OPS share weapon pickup masks (1E2508). The next
+    // byte independently forces the bonus starter in 1B7800 and 1DEC70.
+    // Keep the mission loadout even when the host chooses silver skins.
+    if(coop::againstAllOdds()) G<uint8_t>(ctx.ebp+0x5cb1)=0;
 }
 struct MissionEnemy {
     uint32_t actor, serial, key;
@@ -778,12 +795,23 @@ static void SyncGoals(X86Context ctx) {
             if(collected[j/32]&mask) return;
         }
     }
-    for(unsigned i=0;i<n;i++) {
+    // The mission-ending goal can precede the secondary counters in the
+    // asset. Its callback evaluates the result immediately. Drain pending
+    // increments first, including multi-step catch-up after a late join.
+    unsigned terminal=n;
+    bool advanced=false;
+    for(unsigned index=0;index<=n;index++) {
+        if(index==n && (terminal==n || advanced)) break;
+        auto i=index==n?terminal:index;
         auto a=local.goals[i],b=remote.goals[i];
         auto row=table+i*12,def=R32(row);
         auto total=G<uint8_t>(def+0x14);
         if(b.state>3 || b.state<a.state || a.state==3 || !b.state ||
            !total || total>127 || b.step>total+1) continue;
+        if(index<n && b.state==3 && (G<uint8_t>(def+0x15)&1)) {
+            if(terminal==n) terminal=i;
+            continue;
+        }
         auto call=ctx;
         if(!a.state) {
             call.eax=row;
@@ -798,7 +826,8 @@ static void SyncGoals(X86Context ctx) {
         call.eax=R32(def+0x10);
         CallGuest(call,0x1ba430,{});
         combatLog("goal advance %u state %u step %u\n",i,R32(row+8),R32(row+4));
-        if(G<uint8_t>(def+0x15)&1) return;
+        if(index==n) return;
+        advanced|=R32(row+8)!=a.state || R32(row+4)!=a.step;
     }
 }
 
@@ -1140,7 +1169,7 @@ static void TeamHealth(X86Context ctx,coop::Pose& me,uint32_t player) {
             reply=peer.aid.request|0x80000000u;
             if(distance<=9.f && hp<fullHealth && ClearWorldPath(ctx,peer.eye,me.eye)) {
                 float ratio=hp/fullHealth;
-                hp=fullHealth*std::sqrt(std::min(1.f,ratio*ratio+.5f));
+                hp=coop::againstAllOdds()?fullHealth:fullHealth*std::sqrt(std::min(1.f,ratio*ratio+.5f));
                 PlayTeamHealSound(ctx);
                 // Only the recipient's health bar should animate.
                 auto call=ctx;
@@ -1187,6 +1216,7 @@ static void TeamHealth(X86Context ctx,coop::Pose& me,uint32_t player) {
         } else {
             call.eax=player;
             CallGuest(call,0x1ea730,{0});
+            if(coop::againstAllOdds() && packs<count && hp>0) hp=fullHealth;
         }
         combatLog("pack give %d hp %.1f packs %u -> %u\n",int(give),hp,count,packs);
     }
@@ -1299,6 +1329,7 @@ void CoopLife(X86Context ctx,coop::Pose& pose) {
             // town. From here cycling and safe placement use normal spectating.
             fullHealth=G<float>(p+0x2f0);
             if(!(fullHealth>0)) return;
+            if(coop::againstAllOdds()) fullHealth=coop::OddsHealth;
             combatLog("orbit entry guard %u\n",unsigned(G<uint8_t>(p+0x8f2)));
             coop::beginJoinOrbit(seat);
             combatLog("joined mission %u in orbit on P%d\n",join.mission,seat);
@@ -1323,7 +1354,7 @@ void CoopLife(X86Context ctx,coop::Pose& pose) {
     }
     if(!coop::spectating()) {
         waitingForTerrain=false;
-        fullHealth=std::max(fullHealth,G<float>(p+0x2f0));
+        fullHealth=coop::againstAllOdds()?coop::OddsHealth:std::max(fullHealth,G<float>(p+0x2f0));
         TeamHealth(ctx,pose,p);
         FriendlyHits(ctx,pose,p);
         // Damage belongs to the live player, independent of NPC animation
@@ -4027,7 +4058,8 @@ X86_FUNC(sub_001EDC90) {
         G<uint8_t>(R32(kGame)+0x2020c)=join.mission-1;
         combatLog("join load mission %u attempt %u\n",join.mission,join.attempt);
     }
-    if(coop::enabled() && R32(kGame)) W32(R32(kGame)+0x2014c,coop::difficulty());
+    if(coop::enabled() && R32(kGame)) W32(R32(kGame)+0x2014c,coop::nativeSkill(coop::difficulty()));
+    game::SetOddsHealth(coop::againstAllOdds());
     __imp__sub_001EDC90(ctx,base);
 }
 // Level data is rebuilt even when the world allocation is reused.
@@ -5197,6 +5229,33 @@ X86_FUNC(sub_001DDD90) {
         }
     }
     __imp__sub_001DDD90(ctx,base);
+}
+// 1E1DF7 filters type 44 entries by difficulty before allocating the pickup.
+// Use the Normal mask only for the inventory pack (1EADC9), never for
+// instant first aid, guns, ammo, objectives or the rest of the area.
+X86_EXTERN_FUNC(__imp__sub_001E1800);
+X86_FUNC(sub_001E1800) {
+    if(!coop::againstAllOdds()) return __imp__sub_001E1800(ctx,base);
+    auto area=R32(ctx.esp+4),manager=R32(0x2d0d64);
+    auto catalog=manager?R32(manager+0x5844):0;
+    auto health=catalog?R32(catalog+0x10):0;
+    auto entries=area?R32(area+4):0;
+    std::vector<std::pair<uint32_t,uint8_t>> restore;
+    if(entries && health) for(unsigned i=0;i<R32(area);++i) {
+        auto row=entries+16*i;
+        if(R32(row)!=44) continue;
+        auto def=R32(row+4);
+        if(!def || R32(def+0x50)!=0) continue;
+        auto variant=G<uint8_t>(def+0x54);
+        if(variant>=G<uint8_t>(catalog+2) || R32(health+16*variant+8)!=0) continue;
+        auto& mask=G<uint8_t>(def+0x57);
+        auto normal=coop::oddsPackMask(mask);
+        if(normal==mask) continue;
+        restore.emplace_back(def+0x57,mask);
+        mask=normal;
+    }
+    __imp__sub_001E1800(ctx,base);
+    for(auto [address,mask]:restore) G<uint8_t>(address)=mask;
 }
 // The USA pickup manager has 64 slots. Slot order can differ across peers.
 static uint32_t PickupKey(uint32_t item) {

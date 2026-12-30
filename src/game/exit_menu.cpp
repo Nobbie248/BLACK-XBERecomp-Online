@@ -31,7 +31,7 @@
 #include "xdk/hle.h"
 
 #include "../common/coop_build.h"
-namespace game { bool CoopRow(X86Context&,unsigned,uint32_t,const char*); bool CoopLabel(X86Context&, uint32_t); }
+namespace game { void SetOddsHealth(bool); bool CoopRow(X86Context&,unsigned,uint32_t,const char*); bool CoopLabel(X86Context&, uint32_t); }
 bool MenuPointerSeeking();
 using namespace kernel;
 using namespace layout;
@@ -185,7 +185,7 @@ static void ApplyHostDifficulty() {
     if(!coop::enabled() || !R32(kGame)) return;
     auto field=R32(kGame)+0x2014c;
     if(previousSkill<0) previousSkill=int(R32(field));
-    W32(field,coop::difficulty());
+    W32(field,coop::nativeSkill(coop::difficulty()));
 }
 static int LobbyBriefing() {
     auto join=coop::pendingJoin();
@@ -266,7 +266,8 @@ struct NetworkSetup {
     }
 };
 static NetworkSetup setup;
-static constexpr const char* skills[]={"EASY","NORMAL","HARD","BLACK OPS"};
+static constexpr const char* skills[]={"EASY","NORMAL","HARD","BLACK OPS","AGAINST ALL ODDS"};
+static_assert(std::size(skills)==coop::AgainstAllOdds+1);
 static const char* missionNames[]={"VEBLENSK","TRENESKA","NASZRAN TOWN","FOUNDRY","ASYLUM","DOCKYARD","BRIDGE","GULAG"};
 static std::string RespawnLabel(unsigned count) {
     if(count>99) return "RESPAWNS  --";
@@ -358,7 +359,7 @@ struct ServerBrowser {
         };
         auto details=[&](const std::string& map,unsigned players,unsigned lives,unsigned fire,unsigned ping,unsigned difficulty,unsigned seats,bool silver,bool lan) {
             float y=linked*kPitch+8.f;
-            place(5,y,.84f);place(7,y+18.f,.84f);place(18,y+36.f,.84f);
+            place(5,y,difficulty==coop::AgainstAllOdds?.72f:.84f);place(7,y+18.f,.84f);place(18,y+36.f,.84f);
             auto line=map+"   "+std::to_string(players)+"/"+std::to_string(seats)+"   "+skills[difficulty];
             auto info=std::string("FF ")+(fire==1?"ON":fire==0?"OFF":"--")+
                       (lan?"    PING ":"    AVG PING ")+(ping?std::to_string(ping)+" MS":"--");
@@ -545,10 +546,10 @@ struct ServerBrowser {
             }
             show(lan?0:1,"PLAYER  "+(player.empty()?"DEFAULT":player));
             if(ok || arrow) {
-                if(row==options) skill=(skill+(input==kInputLeft?3:1))%4;
+                if(row==options) skill=(skill+(input==kInputLeft?std::size(skills)-1:1))%std::size(skills);
                 if(row==options+1) seats=2+(seats-2+(input==kInputLeft?2:1))%3;
             }
-            show(options,std::string("< DIFFICULTY  ")+skills[skill]+" >");
+            show(options,std::string(skill==coop::AgainstAllOdds?"< ":"< DIFFICULTY  ")+skills[skill]+" >");
             show(options+1,"< MAX PLAYERS  "+std::to_string(seats)+" >");
             show(options+2,"CREATE GAME");
             if(!error.empty()) note(error);
@@ -846,7 +847,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         if(host || lobby.connected) {
             Follow(lobbyRows[7],lobbyRows[5]);
             Visible(lobbyRows[7],true);
-            game::CoopRow(ctx,7,0,(std::string("DIFFICULTY  ")+skills[coop::difficulty()]).c_str());
+            game::CoopRow(ctx,7,0,(std::string(coop::againstAllOdds()?"":"DIFFICULTY  ")+skills[coop::difficulty()]).c_str());
         }
 
     }
@@ -1011,6 +1012,7 @@ void Tick(X86Context& ctx, uint32_t ui) {
         coop::leave();
     }
     if(previousSkill>=0 && FindTitleMenu(page) && !coop::enabled() && R32(kGame)) {
+        game::SetOddsHealth(false);
         W32(R32(kGame)+0x2014c,previousSkill);
         previousSkill=-1;
     }
@@ -1139,6 +1141,27 @@ bool CoopMenuEffects(unsigned& elapsed,int& total,int& visible,int& first) {
     return elapsed<600 || (visible>0 && total>visible);
 }
 
+// Against All Odds borrows BLACK OPS for the objective target only. The
+// native results routine also grants lower difficulty unlocks, bonus weapons
+// and career records. Let it evaluate the real mission into a scratch profile
+// before any save UI opens, without publishing those rewards.
+X86_EXTERN_FUNC(__imp__sub_001FC5D0);
+X86_FUNC(sub_001FC5D0) {
+    constexpr uint32_t profile=0x2d0d80,bytes=0x530;
+    if(!coop::againstAllOdds() || R32(ctx.esp+4)!=profile)
+        return __imp__sub_001FC5D0(ctx,base);
+    static const auto scratch=mem::AllocSystem(bytes,16);
+    std::memcpy(HostPtr(scratch),HostPtr(profile),bytes);
+    W32(ctx.esp+4,scratch);
+    // The notification queues are global even when the profile is private.
+    uint8_t rewards[0x77];
+    std::memcpy(rewards,HostPtr(0x2d4778),sizeof(rewards));
+    auto unlocked=G<uint16_t>(0x2f412c);
+    __imp__sub_001FC5D0(ctx,base);
+    std::memcpy(HostPtr(0x2d4778),rewards,sizeof(rewards));
+    G<uint16_t>(0x2f412c)=unlocked;
+}
+
 // Observe the game's own evaluation. Never recompute or write profile data.
 X86_EXTERN_FUNC(__imp__sub_001F5B90);
 X86_FUNC(sub_001F5B90) {
@@ -1217,7 +1240,7 @@ X86_EXTERN_FUNC(__imp__sub_00124F00);
 X86_FUNC(sub_00124F00) {
     if(coop::enabled()) {
         ApplyHostDifficulty();
-        const char index[]={char('0'+coop::difficulty()),0};
+        const char index[]={char('0'+coop::nativeSkill(coop::difficulty())),0};
         W32(ctx.esp+4,flash::Text(index));
     }
     __imp__sub_00124F00(ctx,base);
@@ -1226,11 +1249,19 @@ X86_FUNC(sub_00124F00) {
 // LevelSelect and StartLevel both test the active difficulty's unlock byte.
 // Expose only this mission for the duration of the synchronous menu callback.
 static void BriefingCallback(X86Context& ctx,uint8_t* base,bool select,void (*run)(X86Context&,uint8_t*)) {
-    if(briefing<0 || !coop::enabled() || !R32(kGame)) return run(ctx,base);
+    if(!coop::enabled() || !R32(kGame)) return run(ctx,base);
+    int mission=briefing;
+    // With no profile, Difficulty can invoke StartLevel directly before
+    // the briefing is built. BLACK OPS is locked on a fresh profile.
+    if(mission<0 && !select && coop::againstAllOdds()) {
+        auto map=G<uint8_t>(R32(kGame)+0x2020c);
+        for(int i=0;i<8;i++) if(coop::missionMaps[i]==map) mission=i;
+    }
+    if(mission<0 || mission>=8) return run(ctx,base);
     ApplyHostDifficulty();
-    auto difficulty=coop::difficulty();
+    auto difficulty=coop::nativeSkill(coop::difficulty());
     if(difficulty>=4) return run(ctx,base);
-    auto flag=0x2d0d9e+32*(difficulty*8+briefing);
+    auto flag=0x2d0d9e+32*(difficulty*8+mission);
     auto old=G<uint8_t>(flag);
     G<uint8_t>(flag)=1;
     if(select) {
@@ -1251,6 +1282,12 @@ void ExitMenu(X86Context& ctx, uint8_t*) {
     // 0x124374 consumes pending page requests. Reject only attract movies
     // from the title while the co-op controls own it, before the fade starts.
     auto ui=ctx.ebp;
+    // This mode has no single-player profile slot to save. Only redirect
+    // the post-results save question. Never answer a storage dialog.
+    if(coop::againstAllOdds() && briefing>=0 && nativeResult && R32(ui+kPageAsked)==1 &&
+       HasPrefix(static_cast<const char*>(HostPtr(ui+kPageName)),"ResultsScreen") &&
+       HasPrefix(static_cast<const char*>(HostPtr(ui+kTargetPage)),"memcardmessage"))
+        std::memcpy(HostPtr(ui+kTargetPage),"MissionModeSelect",sizeof("MissionModeSelect"));
     // Without a profile, Start normally skips the briefing altogether.
     // Enter the same native map screen as a player with an existing save.
     if(coop::enabled() && lobbyOpen && briefing>=0 && launchUntil>GetTickCount64() &&

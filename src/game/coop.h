@@ -356,7 +356,17 @@ struct Marker {
 };
 bool enabled();
 enum class Route { Lan, Server };
+// The native campaign, save slots and briefing only support indices 0..3.
+constexpr unsigned AgainstAllOdds=4;
+constexpr unsigned nativeSkill(unsigned skill){return skill==AgainstAllOdds?3:skill;}
 unsigned difficulty();
+bool againstAllOdds();
+
+constexpr float BlackOpsHealth=750.f;
+constexpr float OddsHealth=BlackOpsHealth/2;
+constexpr uint8_t oddsPackMask(uint8_t flags) {
+    return uint8_t((flags&~4u)|((flags&2u)<<1));
+}
 unsigned playerLimit();
 const char* lanHostError();
 bool begin(bool host, uint32_t address, uint32_t room, int guest = 2, Route route = Route::Lan, unsigned skill=1, unsigned seats=4);

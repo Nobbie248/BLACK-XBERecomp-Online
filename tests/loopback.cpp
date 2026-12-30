@@ -587,7 +587,7 @@ int main(int argc, char **argv) {
             puts("PASS promoted host death history, full destruction history, reordered rejoin and restart reset");
         }
         {
-            for(bool enabled:{false,true}) for(unsigned seats=2;seats<=4;++seats) for(unsigned skill=0;skill<4;++skill) {
+            for(bool enabled:{false,true}) for(unsigned seats=2;seats<=4;++seats) for(unsigned skill=0;skill<=AgainstAllOdds;++skill) {
                 sessionSkill=skill;sessionSeats=seats;
                 silver=enabled;
                 auto flags=sessionFlags();
@@ -598,8 +598,16 @@ int main(int argc, char **argv) {
             }
             silver=false;
             puts("PASS silver weapons independent of difficulty, player limit and retry flags");
+            for(unsigned d=0;d<=AgainstAllOdds;d++) assert(nativeSkill(d)==(d==4?3:d));
+            assert(!againstAllOdds()); // disconnected, even with the last selection cached
+            for(unsigned flags=0;flags<=255;flags++) {
+                auto mask=oddsPackMask(uint8_t(flags));
+                assert(bool(mask&4)==bool(flags&2) && (mask&~4u)==(flags&~4u));
+            }
+            assert(OddsHealth==375.f && OddsHealth*2==BlackOpsHealth);
+            puts("PASS Against All Odds half health, pack masks and native skill");
             sessionSkill=1;sessionSeats=4;
-            assert(!begin(true,0,1,2,Route::Lan,4,4));
+            assert(!begin(true,0,1,2,Route::Lan,5,4));
             assert(!begin(true,0,1,2,Route::Lan,1,5));
             assert(!begin(false,0,1,3,Route::Lan,1,2));
             puts("PASS all difficulty and player limit combinations, invalid settings and excess seat rejected");
@@ -614,7 +622,7 @@ int main(int argc, char **argv) {
             host.members=3;
             host.peerSeat=2;
             for(int i=0;i<50 && !client.connected(Clock::now());++i) {
-                sessionSkill=3;sessionSeats=2;silver=true;
+                sessionSkill=AgainstAllOdds;sessionSeats=2;silver=true;
                 host.tick({},Clock::now());
                 sessionSkill=1;sessionSeats=4;silver=false;
                 client.tick({},Clock::now());
@@ -622,7 +630,7 @@ int main(int argc, char **argv) {
             }
             assert(titleLobby(true,false)==StartState::Ready);
             assert(client.localReady==16 && poll().count==2);
-            assert(difficulty()==3 && playerLimit()==2);
+            assert(againstAllOdds() && playerLimit()==2);
             assert(silverWeapons());
             toggleSilverWeapons();
             assert(silverWeapons()); // clients cannot change the host's choice
@@ -997,6 +1005,45 @@ int main(int argc, char **argv) {
         }
         {
             for(auto& l:links) l=std::make_unique<Link>();
+            // The fifth difficulty is a session flag. A host may have all
+            // four players on different native profiles, including no save.
+            for(unsigned m=0;m<8;++m) {
+                slot=1; participants=7; sessionSkill=AgainstAllOdds; sessionSeats=4;
+                silver=(m%2)!=0;
+                progress={100+m,1+m};
+                beginResults(m,false);
+                assert(nextLobby(false,false,m,false)==StartState::ReturnLobby && !upcoming);
+                beginResults(m,true);
+                unsigned dest=m<7?m+1:7;
+                assert(missionChoice()==dest && upcoming==dest+1);
+                unsigned page=AtSelect|((dest+1)<<8);
+                for(auto& l:links) {
+                    l->seen=l->campaignAt=Clock::now();
+                    l->campaign.progress=progress;
+                    l->campaign.next=page;
+                }
+                --links[2]->campaign.progress.attempt;
+                assert(nextLobby(true,true,dest,false)==StartState::Waiting);
+                links[2]->campaign.progress=progress;
+                assert(nextLobby(true,true,dest,false)==StartState::Starting);
+                for(auto& l:links) {
+                    l->campaign.next=page|Commit;
+                    l->campaign.items[0]=startTicket;
+                }
+                assert(nextLobby(true,false,dest,false)==StartState::Launch);
+                auto flags=sessionFlags();
+                slot=2;sessionSkill=1;silver=false;
+                readSessionFlags(flags);
+                assert(againstAllOdds() && silverWeapons()==bool(m%2));
+                beginResults(m,true);
+                auto& host=*links[0];
+                host.campaign.next=page|Commit|AllHere;
+                assert(nextLobby(true,false,dest,false)==StartState::Launch);
+                assert(prepareMissionLoad() && pendingJoin().mission==missionMaps[dest]+1);
+                finishJoin();
+            }
+            slot=0;sessionSkill=1;silver=false;choice=0;participants=nextState=upcoming=0;progress={};
+            puts("PASS Against All Odds all eight results, failed objectives, late P4, host commit and final replay");
             for(bool initial:{true,false}) {
                 slot=1; participants=7; nextState=0;
                 progress=initial?Progress{}:Progress{55,7};
