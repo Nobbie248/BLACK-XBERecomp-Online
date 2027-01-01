@@ -67,6 +67,10 @@ def verify(archive, manifest, version, exe=None):
         eos = 'EOSSDK-Win64-Shipping.dll'
         if version >= 13 and eos in checks and z.read(eos) not in z.read('BLACK.exe'):
             raise ValueError('Signed EXE is missing its matching EOS runtime')
+        if version >= 14:
+            config = z.read('compiler/config/game.toml')
+            if not config or config not in z.read('BLACK.exe'):
+                raise ValueError('Signed EXE is missing its matching recompiler configuration')
         for name, expected in checks.items():
             with z.open(name) as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:

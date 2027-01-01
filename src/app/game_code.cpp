@@ -108,16 +108,24 @@ fs::path ConfigFor(const std::string& xbe) {
     return {};
 }
 
+fs::path WorkDir(const Image& image) { return CompilerDir() / "work" / image.exe; }
+
 std::vector<Image> Images() {
     std::vector<Image> images;
     for (auto& [xbe, exe] : kGame.images) {
         std::string name = exe;
-        images.push_back({std::wstring(name.begin(), name.end()), xbe, ConfigFor(xbe)});
+        Image& image = images.emplace_back(Image{std::wstring(name.begin(), name.end()), xbe, {}});
+#ifdef BLACK_GAME_CONFIG
+        if (image.xbe == IMAGE_XBE) {
+            image.config = WorkDir(image) / L"game.toml";
+            continue;
+        }
+#endif
+        image.config = ConfigFor(xbe);
     }
     return images;
 }
 
-fs::path WorkDir(const Image& image) { return CompilerDir() / "work" / image.exe; }
 fs::path CodeDll(const Image& image) { return ExeDir() / (image.exe + L".dll"); }
 fs::path StampFile(const Image& image) { return WorkDir(image) / "built.txt"; }
 std::wstring Quote(const fs::path& path) { return L"\"" + path.wstring() + L"\""; }
@@ -381,10 +389,37 @@ private:
     HANDLE log_ = INVALID_HANDLE_VALUE;
 };
 
+#ifdef BLACK_IMPORT_LIB
+// Older updaters replace only BLACK.exe. Take the hook map and import library
+// from the same release, under the game-code mutex, only when rebuilding.
+bool WriteBuildInput(const wchar_t* resource, const fs::path& path) {
+    HRSRC res = FindResourceW(nullptr, resource, RT_RCDATA);
+    DWORD size = res ? SizeofResource(nullptr, res) : 0;
+    auto data = size ? LockResource(LoadResource(nullptr, res)) : nullptr;
+    if (!data) return RecordFailure(L"Missing embedded " + path.filename().wstring() + L". Restore BLACK.exe.");
+    // Only replace files in the work folder. Never follow a stale file link.
+    DeleteFileW(path.c_str());
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return RecordFailure(L"Could not create " + path.filename().wstring() + L" in the compiler work folder.");
+    DWORD written = 0;
+    bool ok = WriteFile(file, data, size, &written, nullptr) && written == size;
+    if (!CloseHandle(file) || !ok) {
+        DeleteFileW(path.c_str());
+        return RecordFailure(L"Could not finish writing " + path.filename().wstring() + L".");
+    }
+    return true;
+}
+#endif
+
 // xbe_recomp writes each image's C++ into its work folder, the images side by side
 bool Translate(std::vector<Target>& targets, Processes& run) {
     std::vector<HANDLE> processes;
     for (Target& target : targets) {
+#ifdef BLACK_GAME_CONFIG
+        if (target.image->xbe == IMAGE_XBE && !WriteBuildInput(L"BLACK_HOOK_CONFIG", target.image->config))
+            return false;
+#endif
         fs::path work = WorkDir(*target.image);
         fs::path xbe = work / target.image->xbe;
         std::ofstream(xbe, std::ios::binary).write(reinterpret_cast<const char*>(target.xbe.data()), target.xbe.size());
@@ -467,28 +502,11 @@ bool Compile(std::vector<Job>& jobs, Processes& run) {
     return true;
 }
 
-// Older updaters replace only the EXE. Use its matching imports on every
-// release link, even if the original compiler folder predates new hooks.
-// PrepareGameCode holds the game-code mutex through this step and the link.
 bool ImportLibrary(const Image& image, fs::path& path) {
 #ifdef BLACK_IMPORT_LIB
     if (image.xbe == IMAGE_XBE) {
-        HRSRC res = FindResourceW(nullptr, L"BLACK_IMPORTS", RT_RCDATA);
-        DWORD size = res ? SizeofResource(nullptr, res) : 0;
-        auto data = size ? LockResource(LoadResource(nullptr, res)) : nullptr;
-        if (!data) return RecordFailure(L"Missing embedded BLACK import library. Restore BLACK.exe.");
         path = WorkDir(image) / L"host-imports.lib";
-        // Never truncate the installed library or follow a stale work-file link.
-        DeleteFileW(path.c_str());
-        HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                                  FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE)
-            return RecordFailure(L"Could not create host-imports.lib in the compiler work folder.");
-        DWORD written = 0;
-        bool ok = WriteFile(file, data, size, &written, nullptr) && written == size;
-        if (!CloseHandle(file) || !ok)
-            return RecordFailure(L"Could not write the complete BLACK import library.");
-        return true;
+        return WriteBuildInput(L"BLACK_IMPORTS", path);
     }
 #endif
     path = CompilerDir() / (image.exe + L".lib");

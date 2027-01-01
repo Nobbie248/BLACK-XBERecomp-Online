@@ -19,11 +19,13 @@ The HLSL compatibility changes are applied to a generated build-directory copy. 
 
 ## Co-op update audit
 
-Publish only `BLACK.zip` on [Nobbie248/BLACK-XBERecomp-Online Releases](https://github.com/Nobbie248/BLACK-XBERecomp-Online/releases). The in-game updater reads the latest stable release. V3 and older builds require a one-time manual installation of a ZIP-aware build.
+Publish only `BLACK.zip` on [Nobbie248/BLACK-XBERecomp-Online Releases](https://github.com/Nobbie248/BLACK-XBERecomp-Online/releases). The in-game updater reads the latest stable release. The revised V3 ZIP supports this format. The original V3 executable that fetched standalone files needs a one-time manual update.
 
 1. Increment the internal version in `src/common/updates.cpp` for each new release. Run `release.bat` and copy its `BLACK-XBERecomp.zip` to `out/BLACK.zip`. The first link creates `compiler/BLACK.lib`. The second build sets `BLACK_EMBED_IMPORTS=1` to embed a snapshot in the EXE. Packaging compares that resource with the final import library.
 2. Use Python 3.11+ with cryptography installed and run `tools/sign_update.ps1` under PowerShell 7 with the original signing key. The script audits the package, embeds the signed manifest and verifies the resulting ZIP. Keep `out/update.bin` locally.
-3. Run `python tools/verify_update.py 6 out/BLACK.zip --exe out/build/release/BLACK.exe` with the appropriate internal version. Publish the verified ZIP unchanged. Recompressing or reordering entries breaks range updates.
+3. Run `python tools/verify_update.py 14 out/BLACK.zip --exe out/build/release/BLACK.exe` with the appropriate internal version. Publish the verified ZIP unchanged. Recompressing or reordering entries breaks range updates.
+
+V4.0.0 embeds the matching recompiler hook definitions alongside the import library. Test an EXE-only upgrade with an older compiler folder. After the rebuild, compare the work folder's `game.toml` and `host-imports.lib` against the release ZIP. The original `compiler/config/game.toml` should stay unchanged. Check that a second launch reuses the DLL.
 
 The updater reads the first 179 bytes to check the signed version and requests the prefix through BLACK.exe on confirmation. Only BLACK.exe is authenticated and installed. From V3.0.4 the signed EXE carries its own import library. When rebuilding Black.dll, the game links against that copy in the compiler work folder. An older compiler/BLACK.lib can stay in place. Keep the other compiler files installed. V3.0.7 and newer Server releases also embed the matching EOS runtime in the signed EXE. On startup BLACK checks the local runtime and replaces missing or mismatched copies before the first EOS call. The package audit checks the embedded copy against the signed Epic DLL. The updater still transfers only the EXE. Keep it under the legacy 64 MiB size limit.
 

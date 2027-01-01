@@ -32,6 +32,11 @@ if("$ENV{BLACK_EMBED_IMPORTS}" STREQUAL "1")
     set(imports "${build_dir}/release_imports.lib")
     configure_file("${build_dir}/compiler/BLACK.lib" "${imports}" COPYONLY)
     file(SHA256 "${imports}" import_hash)
+    # The ZIP updater installs only BLACK.exe. The recompiler needs the
+    # hook definitions from this checkout even on a previous installation.
+    file(TO_CMAKE_PATH "${SRC}/config/game.toml" game_config)
+    file(SHA256 "${game_config}" config_hash)
+    string(APPEND text "#define BLACK_GAME_CONFIG \"${game_config}\"\n// ${config_hash}\n")
     # Legacy updaters only install the signed EXE. Carry the exact runtime
     # our Server build links against so it can repair old installs offline.
     file(READ "${build_dir}/eos-runtime.txt" eos)

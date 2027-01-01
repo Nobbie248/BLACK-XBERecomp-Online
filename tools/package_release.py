@@ -68,6 +68,7 @@ def package(out, d3d, crt, dest):
         raise ValueError('A pinned portable build cannot be used for a first-run compiler package')
     verify_tools(out)
     verify_imports(out/'BLACK.exe', out/'compiler/BLACK.lib')
+    verify_resource(out/'BLACK.exe', 'BLACK_HOOK_CONFIG', out/'compiler/config/game.toml')
     files = {'BLACK.exe': out/'BLACK.exe', d3d.name: d3d}
     for name in ('dxcompiler.dll', 'dxil.dll', 'FSR/license.txt'):
         files[name] = out/name

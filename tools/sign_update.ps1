@@ -1,11 +1,12 @@
 # Run under PowerShell 7 after building and packaging. Increment version in
 # updates.cpp before each public release. Never publish a local DLL or receipt.
+param([string]$BuildDir = "$PSScriptRoot/../out/build/release")
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 $source=Get-Content "$root/src/common/updates.cpp" -Raw
 if($source -notmatch 'constexpr unsigned version = (\d+);'){throw 'Missing release version'}
 $version=[uint32]$Matches[1]
-$exe="$root/out/build/release/BLACK.exe"
+$exe=Join-Path $BuildDir 'BLACK.exe'
 $sha=[Convert]::FromHexString((Get-FileHash $exe -Algorithm SHA256).Hash)
 $key=[Security.Cryptography.CngKey]::Open('BLACK-sillywilly-release-v1')
 $signer=[Security.Cryptography.ECDsaCng]::new($key)
