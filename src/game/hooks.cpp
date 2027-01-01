@@ -3623,12 +3623,12 @@ static void SquadStance(uint32_t pose,const coop::Pose& peer) {
 struct SlingFrame { pistolPose::Vec grip,side,up,front; };
 static SlingFrame BackFrame(uint32_t pose) {
     using namespace pistolPose;
-    auto unit=[](Vec v){return v*(1.f/std::sqrt(std::max(v.dot(v),.00001f)));};
-    auto hip=read(pose+64+48),neck=read(pose+64*15+48);
-    Vec up=unit(neck-hip),side=unit(read(pose+64*20+48)-read(pose+64*19+48));
-    Vec front=unit(side.cross(up));
-    side=unit(up.cross(front));
-    return {hip+(neck-hip)*.85f-front*.306f-side*.218f,side,up,front};
+    // The pack follows the upper spine. The shoulder line twists separately
+    // when aiming, which would drive the slung barrel through the pack.
+    auto spine=pose+64*11;
+    Vec right=read(spine),up=read(spine+16),back=read(spine+32);
+    Vec grip=read(spine+48)+right*.174f+up*.070f+back*.278f;
+    return {grip,right*(-1.f),up,back*(-1.f)};
 }
 // Reach with the same two-link solver as ADS. Rotate the firing wrist
 // before the game samples its gun socket. Never run NPC grenade scripts.
@@ -5873,7 +5873,9 @@ X86_FUNC(sub_001C6110) {
     auto [grip,side,up,front]=BackFrame(pose);
     auto root=actor+0x70;
     auto world=[&](Vec v){return read(root)*v.x+read(root+16)*v.y+read(root+32)*v.z;};
-    Vec forward=side*.6f-up*.8f,top=up*.6f+side*.8f;
+    // Follow the slope of the pack, then lay the gun diagonally across it.
+    Vec slope=up*.9972f+front*.0748f;
+    Vec forward=side*.53f-slope*.848f,top=slope*.53f+side*.848f;
     Vec rows[]={world(top.cross(forward)),world(top),world(forward),world(grip)+read(root+48)};
     for(int i=0;i<4;++i) {
         std::memcpy(HostPtr(matrix+16*i),&rows[i],12);
