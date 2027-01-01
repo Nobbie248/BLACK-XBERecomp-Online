@@ -347,7 +347,8 @@ void DrawOverlay(X86Context& ctx, uint8_t*) {
             if(marker[i].firing) label+='*';
             label+="  "+std::to_string(marker[i].metres)+" M";
             float x=marker[i].x*output_width,y=marker[i].y*480;
-            DrawAligned(ctx,font,view,label.c_str(),x,y-12,kSize,{kGrey,kGrey,kGrey},.5f);
+            constexpr float tagSize=kSize*.5f;
+            DrawAligned(ctx,font,view,label.c_str(),x,y+3-tagSize,tagSize,{kGrey,kGrey,kGrey},.5f);
             if(auto ticks=coop::healthSegments(marker[i].vitality)) {
                 Tint ink=coop::criticalHealth(ticks)?Tint{.90f,.08f,.04f}:Tint{.15f,.68f,.18f};
                 // Quantize the whole meter once. Fractional tick pitch made
