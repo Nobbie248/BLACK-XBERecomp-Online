@@ -1075,7 +1075,7 @@ void Tick(X86Context& ctx, uint32_t ui) {
             }
         }
     }
-    // Leave only after the native mission teardown has returned to the title.
+    // Keep the game-side teardown in co-op until we reach the title.
     if(!coop::enabled()) quitMission=false;
     else if(quitMission && FindTitleMenu(page)) {
         quitMission=false;
@@ -1243,14 +1243,20 @@ X86_FUNC(sub_001F5B90) {
 
 // Opening Pause, then resuming or restarting, must not disband the room
 // when a later Results screen returns the squad to the title movie.
+static void ConfirmMissionQuit() {
+    quitMission=coop::enabled();
+    // Start the asynchronous handoff on confirmation. Some title pages
+    // take a long time to appear, or bypass the normal title menu.
+    if(quitMission && coop::seat()==1 && online::active()) online::stop();
+}
 X86_EXTERN_FUNC(__imp__sub_00124850);
 X86_FUNC(sub_00124850) { // QuitLevel
-    quitMission=coop::enabled();
+    ConfirmMissionQuit();
     __imp__sub_00124850(ctx,base);
 }
 X86_EXTERN_FUNC(__imp__sub_00124750);
 X86_FUNC(sub_00124750) { // QuitFromMissionFailed
-    quitMission=coop::enabled();
+    ConfirmMissionQuit();
     __imp__sub_00124750(ctx,base);
 }
 

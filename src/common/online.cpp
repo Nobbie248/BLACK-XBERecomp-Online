@@ -238,12 +238,14 @@ struct Service {
     // The worker publishes routes and the role change under the same lock.
     // Do not carry the previous owner's packets across that boundary.
     unsigned changedSeat=0;
-    ID promote{};
+    ID promote{},exitOwner{};
+    // Worker only. EOS may deliver the status before its cached details change.
+    ID announcedOwner{};
+    bool membershipLost=false,leaving=false;
     bool promotionError=false;
     bool removed=false;
     std::vector<ID> banned;
     Clock::time_point nextKick{};
-    bool takingOver=false;
     std::array<std::string,3> seatUsers{};
     unsigned assignedSeat=0;
     Clock::time_point nextRequest{};
@@ -251,7 +253,15 @@ struct Service {
         auto& s=*static_cast<Service*>(event->ClientData);
         if(!event->LobbyId || s.current!=event->LobbyId)return;
         s.dirty=true;
-        if(event->TargetUserId==s.me && event->CurrentStatus==EOS_ELobbyMemberStatus::EOS_LMS_KICKED){
+        using Status=EOS_ELobbyMemberStatus;
+        const auto status=event->CurrentStatus;
+        if(status==Status::EOS_LMS_PROMOTED)s.announcedOwner=event->TargetUserId;
+        else if(status!=Status::EOS_LMS_JOINED && s.announcedOwner==event->TargetUserId)s.announcedOwner={};
+        if(event->TargetUserId!=s.me)return;
+        if(status==Status::EOS_LMS_LEFT || status==Status::EOS_LMS_DISCONNECTED ||
+           status==Status::EOS_LMS_KICKED || status==Status::EOS_LMS_CLOSED)s.membershipLost=true;
+        if(status==Status::EOS_LMS_JOINED)s.membershipLost=false;
+        if(status==Status::EOS_LMS_KICKED){
             std::lock_guard lock(s.mutex);
             if(s.epoch==s.generation)s.removed=true;
         }
@@ -284,6 +294,17 @@ struct Service {
     }
     bool runtimeMissing=false;
     std::jthread worker;
+    // Called with mutex held, before submit clears the current routes.
+    ID soleGuest() const {
+        if(seat!=1 || task.kind!=Task::Host)return {};
+        ID target{};
+        for(const auto& c:channels){
+            if(c.local || (target && c.peer))return {};
+            if(c.peer)target=c.peer;
+        }
+        if(std::find(banned.begin(),banned.end(),target)!=banned.end())return {};
+        return target;
+    }
     void submit(Task next,unsigned map=0,unsigned count=0){
         nearby.clear();scan={};
         banned.clear();removed=false;nextKick={};
@@ -482,6 +503,10 @@ void Service::refresh(){
     if(!d.load() || !current.starts_with("BLCK1") || current.size()!=11)throw R::EOS_NotFound;
     if(session.kind==Task::Join && d.get("build")!=BLACK_COOP_BUILD)throw R::EOS_IncompatibleVersion;
     auto owner=d.info->LobbyOwnerUserId;
+    if(membershipLost || EOS_Connect_GetLoginStatus(connect,me)!=EOS_ELoginStatus::EOS_LS_LoggedIn)return;
+    if(announcedOwner && owner!=announcedOwner)return;
+    announcedOwner={};
+    const bool takingOver=session.kind==Task::Join && owner==me;
     Directory next;
     next.code=current.substr(5);
     std::array<ID,3> routes{};
@@ -498,30 +523,20 @@ void Service::refresh(){
         peers={};
         for(auto& c:channels)c={};
     }
-    if(session.kind==Task::Join && owner==me){
+    if(takingOver){
         // EOS is the sole arbiter. A packet timeout is not permission
         // to split the squad into a second public lobby.
         std::lock_guard lock(mutex);
         if(epoch!=generation)return;
-        if(!pendingOwner || !assignedSeat || !seat)throw R::EOS_NotFound;
+        if(removed || !pendingOwner || seat<2 || seat>4 || seat!=assignedSeat)throw R::EOS_NotFound;
         const unsigned room=d.number("room",999999999);
         if(!room || room!=view.room)throw R::EOS_NotFound;
-        // Migration preserves an existing session, even at the creation cap.
-        hostSlot.acquire();
-        session={Task::Host,clean(d.get("title")),task.hidden,d.number("skill",coop::AgainstAllOdds),
-                 d.info->MaxMembers,room};
-        task=session;advertisedSkill=session.skill;
-        level=d.number("mission",7);lives=d.number("lives",99);fire=d.number("fire",1)!=0;silver=d.number("silver",1)!=0;
-        movement=d.number("movement",coop::MovementMask);
         // Reserve our former seat for the outgoing owner if still present.
-        if(assignedSeat>=2 && assignedSeat<=4)seatUsers[assignedSeat-2]=user(pendingOwner);
-        takingOver=true;
-        peers={};pendingOwner={};
-        for(auto& c:channels)c={};
+        seatUsers[assignedSeat-2]=user(pendingOwner);
     }
-    if(session.kind==Task::Host){
+    if(session.kind==Task::Host || takingOver){
         if(owner!=me)throw R::EOS_NotFound;
-        next.seat=1;next.room=session.room;
+        next.seat=1;next.room=takingOver?d.number("room",999999999):session.room;
         EOS_LobbyDetails_GetMemberCountOptions count{EOS_LOBBYDETAILS_GETMEMBERCOUNT_API_LATEST};
         auto n=EOS_LobbyDetails_GetMemberCount(d.h,&count);
         std::vector<ID> added,blocked;
@@ -551,19 +566,37 @@ void Service::refresh(){
             if(takingOver){
                 auto name=user(id);
                 auto it=std::find(seatUsers.begin(),seatUsers.end(),name);
-                if(!name.empty() && it!=seatUsers.end() && unsigned(it-seatUsers.begin())<session.seats-1){
+                if(!name.empty() && it!=seatUsers.end() && unsigned(it-seatUsers.begin())<d.info->MaxMembers-1){
                     routes[it-seatUsers.begin()]=id;
                     continue;
                 }
             }
-            auto p=std::find(peers.begin(),peers.end(),id);
+            auto p=takingOver?peers.end():std::find(peers.begin(),peers.end(),id);
             if(p!=peers.end())routes[p-peers.begin()]=id;
             else added.push_back(id);
         }
         unsigned localCount=0;
         for(auto& peer:local)if(peer.linked)++localCount;
-        for(auto id:added)for(unsigned i=0;i<session.seats-1;i++)
+        for(auto id:added)for(unsigned i=0;i<d.info->MaxMembers-1;i++)
             if(!routes[i] && !local[i].linked){routes[i]=id;break;}
+        if(takingOver){
+            // Publish the confirmed role and routes together. A slow or failed
+            // directory write must never keep the new host reconnecting to P1.
+            std::lock_guard lock(mutex);
+            if(epoch!=generation || removed)return;
+            hostSlot.acquire();
+            session={Task::Host,clean(d.get("title")),task.hidden,d.number("skill",coop::AgainstAllOdds),
+                     d.info->MaxMembers,next.room};
+            task=session;advertisedSkill=session.skill;
+            level=d.number("mission",7);lives=d.number("lives",99);fire=d.number("fire",1)!=0;silver=d.number("silver",1)!=0;
+            movement=d.number("movement",coop::MovementMask);
+            peers=routes;pendingOwner={};assignedSeat=0;
+            for(unsigned i=0;i<3;i++){channels[i]={};channels[i].peer=routes[i];}
+            view=next;
+            seat=changedSeat=1;
+            dirty=true;
+            return;
+        }
         for(unsigned i=0;i<3;i++)if(routes[i])local[i].close();
         struct Mod{EOS_HLobbyModification h{};~Mod(){if(h)EOS_LobbyModification_Release(h);}} mod;
         auto put=[&](const char* k,std::string v,bool priv=false){
@@ -638,10 +671,7 @@ void Service::refresh(){
     }
     std::lock_guard lock(mutex);
     if(generation!=epoch)return;
-    if(takingOver){
-        seat=changedSeat=1;
-        takingOver=false;
-    }else if(session.kind==Task::Join && seat>=1 && next.seat &&
+    if(session.kind==Task::Join && seat>=1 && next.seat &&
              (seat==1 || seat!=next.seat || peers[seat-2]!=owner)){
         // Keep the existing lobby, but reset the game's link sequences.
         seat=changedSeat=next.seat;
@@ -657,6 +687,7 @@ void Service::refresh(){
 }
 void Service::pump(){
     EOS_Platform_Tick(platform);
+    if(leaving)return;
     {
         std::lock_guard lock(mutex);
         if(epoch!=generation)return;
@@ -739,20 +770,37 @@ void Service::pump(){
     }
 }
 void Service::leave(){
-    pendingOwner={};assignedSeat=0;dirty=false;takingOver=false;seatUsers={};
+    ID successor{};
+    {
+        std::lock_guard lock(mutex);
+        successor=exitOwner;exitOwner={};
+    }
+    leaving=true;
+    if(successor && !current.empty() && session.kind==Task::Host && !membershipLost &&
+       std::find(peers.begin(),peers.end(),successor)!=peers.end()){
+        // A normal two-player Quit is a handoff, just like /host. Wait on
+        // the SDK worker only. LeaveLobby still runs if promotion fails.
+        EOS_Lobby_PromoteMemberOptions opt{EOS_LOBBY_PROMOTEMEMBER_API_LATEST,current.c_str(),me,successor};
+        Result done;
+        EOS_Lobby_PromoteMember(lobby,&opt,&done,Result::complete);
+        wait(done);
+    }
+    pendingOwner={};assignedSeat=0;dirty=false;seatUsers={};
     desktop.close();advertise={};
     for(auto& link:local)link.close();
     localGuest=false;
     peers={};
-    if(current.empty()){hostSlot.release();return;}
-    EOS_P2P_CloseConnectionsOptions close{EOS_P2P_CLOSECONNECTIONS_API_LATEST,me,&socket};
-    EOS_P2P_CloseConnections(p2p,&close);
-    Result r;
-    // Leaving lets EOS promote a member and preserves the lobby code.
-    EOS_Lobby_LeaveLobbyOptions opt{EOS_LOBBY_LEAVELOBBY_API_LATEST,me,current.c_str()};
-    EOS_Lobby_LeaveLobby(lobby,&opt,&r,Result::complete);
-    wait(r);
-    current.clear();
+    if(!current.empty()){
+        EOS_P2P_CloseConnectionsOptions close{EOS_P2P_CLOSECONNECTIONS_API_LATEST,me,&socket};
+        EOS_P2P_CloseConnections(p2p,&close);
+        Result r;
+        // Leave automatic EOS migration enabled as the fallback.
+        EOS_Lobby_LeaveLobbyOptions opt{EOS_LOBBY_LEAVELOBBY_API_LATEST,me,current.c_str()};
+        EOS_Lobby_LeaveLobby(lobby,&opt,&r,Result::complete);
+        wait(r);
+        current.clear();
+    }
+    leaving=false;membershipLost=false;announcedOwner={};
     hostSlot.release();
 }
 void Service::run(std::stop_token stop){
@@ -872,7 +920,12 @@ void joinRoom(std::string id,bool byCode){
     service.submit({Task::Join,byCode?"BLCK1"+id:id});
 }
 void cancelRoom(){std::lock_guard lock(service.mutex);service.submit({});}
-void stop(){cancelRoom();}
+void stop(){
+    std::lock_guard lock(service.mutex);
+    if(service.task.kind==Task::Idle)return;
+    service.exitOwner=service.soleGuest();
+    service.submit({});
+}
 void start(bool host,unsigned seat){std::lock_guard lock(service.mutex);service.seat=host?1:seat;}
 bool active(){std::lock_guard lock(service.mutex);return service.seat!=0;}
 unsigned memberMask(){
@@ -960,6 +1013,7 @@ void browse(){}
 void publish(std::string,bool,unsigned,unsigned,unsigned){}
 void joinRoom(std::string,bool){}
 void cancelRoom(){}
+void stop(){}
 void updateLobby(unsigned,unsigned,bool,bool,unsigned,unsigned){}
 std::string status(){return {};}
 std::string connection(){return {};}
