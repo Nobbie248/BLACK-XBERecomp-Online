@@ -3592,6 +3592,20 @@ static void AimArm(uint32_t pose,unsigned shoulder,pistolPose::Vec lift,pistolPo
     std::memcpy(HostPtr(wrist),orientation,sizeof(orientation));
 }
 
+// Wrist travel in aim space (left, up, forward), in metres. A stock needs
+// to seat against the right shoulder rather than follow the pistol to eye level.
+static pistolPose::Vec AdsTravel(unsigned weapon) {
+    switch(weapon) {
+    case 12: case 16: // M16 and M16/M203 have a high comb and carry handle.
+        return {.002f,.096f,.023f};
+    case 3: case 4: case 5: // SMG, G36C, AK-47
+    case 7: case 9: case 10: case 13: case 15: // launcher, P90, M249, pump, MP5
+        return {.007f,.112f,.012f};
+    default:
+        return {.085f,.157f,.035f};
+    }
+}
+
 // Apply on the fresh, actor-local palette before weapon and helmet sockets.
 // +X is left. Keep the feet in the native directional locomotion tree.
 static void SquadStance(uint32_t pose,const coop::Pose& peer) {
@@ -3600,8 +3614,9 @@ static void SquadStance(uint32_t pose,const coop::Pose& peer) {
     if(peer.trigger&coop::Down) return;
     if(RemoteReload(peer)) s.aim=s.carry=0;
     if(s.aim>0) {
-        float up=std::hypot(peer.aim[0],peer.aim[2]);
-        Vec lift=Vec{.085f,.157f*up+.035f*peer.aim[1],.035f*up-.157f*peer.aim[1]}*s.aim;
+        const auto travel=AdsTravel((peer.equipped&255u)-1u);
+        const float c=std::hypot(peer.aim[0],peer.aim[2]),sn=peer.aim[1];
+        Vec lift=Vec{travel.x,travel.y*c+travel.z*sn,travel.z*c-travel.y*sn}*s.aim;
         AimArm(pose,19,lift);
         AimArm(pose,20,lift);
     }
