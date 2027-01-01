@@ -64,7 +64,7 @@ void queueMission();
 void beginResults(unsigned mission,bool passed);
 void armReplay(unsigned map);
 inline constexpr unsigned ChatLimit=54;
-struct ChatView { char lines[4][ChatLimit+16]; bool down[4],healed[4]; char draft[ChatLimit+1]; bool editing; };
+struct ChatView { std::string spectators; char lines[4][ChatLimit+16]; bool down[4],healed[4]; char draft[ChatLimit+1]; bool editing; };
 ChatView chatView();
 void healedBy(int seat);
 void collectibleProgress(unsigned flags,unsigned done,unsigned total);
@@ -133,6 +133,15 @@ struct Pose {
     Aid aid;
     TeamHits hits[4];
 };
+// The native magazine needs 10 bits. Carry visual state in the spare bits
+// so movement, relayed seats and late joins all use the same snapshot.
+constexpr unsigned MagazineMask=1023u;
+inline unsigned backWeapon(const Pose& p){return (p.magazine>>10)&31u;} // id+1, 0 = none
+inline unsigned watchedSeat(const Pose& p){return (p.magazine>>15)&7u;}
+inline unsigned tossSerial(const Pose& p){return (p.magazine>>18)&255u;}
+inline unsigned loadout(unsigned other,unsigned toss){
+    return ((other<=17?other:0u)<<10)|((toss&255u)<<18);
+}
 constexpr unsigned Fallen=0x40000000u; // actual death, distinct from joining
 constexpr unsigned Reloading=0x80000000u; // high bit of equipped
 // In-flight native bullets can survive the removal of their shooter's gun.
@@ -389,7 +398,7 @@ inline bool criticalHealth(unsigned segments) {
 struct Marker {
     float x, y;
     bool visible, firing;
-    unsigned packs;
+    unsigned packs,metres;
     float vitality;
 };
 bool enabled();
@@ -398,6 +407,7 @@ enum class Route { Lan, Server };
 constexpr unsigned AgainstAllOdds=4;
 constexpr unsigned nativeSkill(unsigned skill){return skill==AgainstAllOdds?3:skill;}
 unsigned difficulty();
+void changeDifficulty(int step);
 bool againstAllOdds();
 
 constexpr float BlackOpsHealth=750.f;

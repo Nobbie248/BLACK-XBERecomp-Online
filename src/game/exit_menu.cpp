@@ -320,7 +320,7 @@ static std::string RespawnLabel(unsigned count) {
 struct ServerBrowser {
     enum Page {Root,Server,Games,Host,Code,Pending,Lan,LanGames,LanHost,LanDirect,LanInfo} page=Root;
     std::string address,selectedId;
-    unsigned skill=1,seats=4;
+    unsigned seats=4;
     bool hidden=false;
     std::string name,code,error;
     unsigned first=0;
@@ -584,32 +584,27 @@ struct ServerBrowser {
         if(page==Host || page==LanHost) {
             bool lan=page==LanHost;
             int options=lan?1:3;
-            layout(ctx,options+3);
+            layout(ctx,options+2);
             auto player=coop::configuredName();
             auto serverName=name.empty()?player:name;
             if(!lan) {
-                Follow(lobbyRows[order[5]],lobbyRows[order[4]]);
                 if(row==2 && (ok || arrow)) hidden=!hidden;
                 show(0,"SERVER  "+(serverName.empty()?"BLACK":serverName));
                 show(2,hidden?"< PRIVATE >":"< PUBLIC >");
             }
             show(lan?0:1,"PLAYER  "+(player.empty()?"DEFAULT":player));
-            if(ok || arrow) {
-                if(row==options) skill=(skill+(input==kInputLeft?std::size(skills)-1:1))%std::size(skills);
-                if(row==options+1) seats=2+(seats-2+(input==kInputLeft?2:1))%3;
-            }
-            show(options,std::string(skill==coop::AgainstAllOdds?"< ":"< DIFFICULTY  ")+skills[skill]+" >");
-            show(options+1,"< MAX PLAYERS  "+std::to_string(seats)+" >");
-            show(options+2,"CREATE GAME");
+            if(row==options && (ok || arrow)) seats=2+(seats-2+(input==kInputLeft?2:1))%3;
+            show(options,"< MAX PLAYERS  "+std::to_string(seats)+" >");
+            show(options+1,"CREATE GAME");
             if(!error.empty()) note(error);
             if(ok && (row==0 || (!lan && row==1))) {
                 edit=row;setup.naming=true;setup.name=(lan || row)?player:serverName;
                 setup.cursor=unsigned(setup.name.size());
             }
-            if(ok && row==options+2) {
+            if(ok && row==options+1) {
                 if(!lan) {
-                    online::publish(serverName,hidden,0,skill,seats);go(ctx,Pending);
-                } else if(coop::begin(true,0,1,2,coop::Route::Lan,skill,seats)) {
+                    online::publish(serverName,hidden,0,1,seats);go(ctx,Pending);
+                } else if(coop::begin(true,0,1,2,coop::Route::Lan,1,seats)) {
                     layout(ctx,5);go(ctx,Lan);
                 } else error=coop::lanHostError();
             }
@@ -636,7 +631,7 @@ struct ServerBrowser {
         if(page==Pending) {
             layout(ctx,1);show(0,d.message);
             if(d.seat) {
-                if(coop::begin(d.seat==1,0,d.room,d.seat==1?2:d.seat,coop::Route::Server,d.seat==1?skill:1,d.seat==1?seats:4)) {
+                if(coop::begin(d.seat==1,0,d.room,d.seat==1?2:d.seat,coop::Route::Server,1,d.seat==1?seats:4)) {
                     layout(ctx,5);go(ctx,Root);
                 } else {online::cancelRoom();go(ctx,Server,serverFocus);error="CONNECTION FAILED";}
             } else if(!d.busy && ok) go(ctx,Server,serverFocus);
@@ -773,7 +768,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
 
         if(coop::enabled()) {
             bool host=coop::seat()==1;
-            constexpr int rows[]={0,1,2,4,8,9,10,11,6,3};
+            constexpr int rows[]={0,1,12,2,4,8,9,10,11,6,3};
             if(servers.linked!=-2) {
                 servers.layout(ctx,5);
                 for(size_t i=0;i<std::size(rows);++i)
@@ -783,7 +778,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
             for(size_t i=1;i<std::size(rows);++i) {
                 auto row=lobbyRows[rows[i]];
                 Follow(row,lobbyRows[0]);
-                G<float>(row+flash::kClipY)=G<float>(lobbyRows[0]+flash::kClipY)+float(i)*21.f;
+                G<float>(row+flash::kClipY)=G<float>(lobbyRows[0]+flash::kClipY)+float(i)*20.f;
                 Visible(row,true);
             }
             if(setup.naming) {
@@ -801,6 +796,11 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
                     setup.name=player;setup.cursor=unsigned(player.size());setup.naming=true;
                     return;
                 }
+            }
+            if(focus==lobbyRows[12] && (input==kInputConfirm || input==kInputLeft || input==kInputRight)) {
+                W32(ui+kMenuInput,0);
+                coop::changeDifficulty(input==kInputLeft?-1:1);
+                input=0;
             }
             if(focus==lobbyRows[4] && (input==kInputConfirm || input==kInputLeft || input==kInputRight)) {
                 W32(ui+kMenuInput,0);
@@ -874,7 +874,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         if(state==S::Rejoin) labels[0]="REJOIN MISSION";
         if(state==S::ResumeBriefing) labels[0]="RETURN TO BRIEFING";
         auto choice=coop::missionChoice();
-        if(host && online::active()) online::updateLobby(choice,coop::respawnLimit(),coop::friendlyFire(),coop::silverWeapons(),coop::movementRules());
+        if(host && online::active()) online::updateLobby(choice,coop::respawnLimit(),coop::friendlyFire(),coop::silverWeapons(),coop::movementRules(),coop::difficulty());
         missionLabel=std::string(host?"< ":"HOST  ")+std::to_string(choice+1)+" "+missionNames[choice]+(host?" >":"");
         labels[1]=missionLabel.c_str();
         lifeLabel=RespawnLabel(!host && !lobby.connected?100:coop::respawnLimit());
@@ -907,19 +907,13 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         }
         if(!network.empty()) network+="   ";
         network+=std::to_string(lobby.count)+"/"+std::to_string(coop::playerLimit())+" PLAYERS";
-        for(int id:{5,7}) {
-            auto row=lobbyRows[id];
-            Follow(row,lobbyRows[3]);
-            G<float>(row+flash::kClipY)+=id==5?-2.f:16.f;
-            G<float>(row+flash::kClipScaleX)=G<float>(row+flash::kClipScaleY)=.84f;
-        }
+        auto level=!host && !lobby.connected?"--":skills[coop::difficulty()];
+        auto skill=std::string(host?"< ":"")+(coop::againstAllOdds()?"":"DIFFICULTY  ")+level+(host?" >":"");
+        game::CoopRow(ctx,12,0,skill.c_str());
+        Follow(lobbyRows[5],lobbyRows[3]);
+        G<float>(lobbyRows[5]+flash::kClipScaleX)=G<float>(lobbyRows[5]+flash::kClipScaleY)=.84f;
         Visible(lobbyRows[5],true);
         game::CoopRow(ctx,5,0,network.c_str());
-        if(host || lobby.connected) {
-            Visible(lobbyRows[7],true);
-            game::CoopRow(ctx,7,0,(std::string(coop::againstAllOdds()?"":"DIFFICULTY  ")+skills[coop::difficulty()]).c_str());
-        }
-
     }
     if(auto pad=std::getenv("BLACK_TEST_PAD")) {
         static std::string last;

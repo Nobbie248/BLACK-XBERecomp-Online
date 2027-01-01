@@ -345,6 +345,7 @@ void DrawOverlay(X86Context& ctx, uint8_t*) {
         for(int i=0;i<4;i++) if(marker[i].visible){
             auto label=coop::playerName(i+1);
             if(marker[i].firing) label+='*';
+            label+="  "+std::to_string(marker[i].metres)+" M";
             float x=marker[i].x*output_width,y=marker[i].y*480;
             DrawAligned(ctx,font,view,label.c_str(),x,y-12,kSize,{kGrey,kGrey,kGrey},.5f);
             if(auto ticks=coop::healthSegments(marker[i].vitality)) {

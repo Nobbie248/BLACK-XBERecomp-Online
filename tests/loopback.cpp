@@ -45,6 +45,10 @@ int main(int argc, char **argv) {
         assert(!silverWeapons());
         toggleSilverWeapons();
         assert(silverWeapons()==primary);
+        changeDifficulty(-1);
+        assert(difficulty()==(primary?0u:1u));
+        changeDifficulty(-1);
+        assert(difficulty()==(primary?AgainstAllOdds:1u));
         assert(!movementRules());
         toggleMovement(Ads);toggleMovement(Sprint);
         assert(movementRules()==(primary?unsigned(Ads|Sprint):0u));
@@ -102,7 +106,7 @@ int main(int argc, char **argv) {
             }
             assert(link.live && worldProps.count==1029);
             assert(silverWeapons());
-            assert(movementRules()==(Ads|Sprint));
+            assert(movementRules()==(Ads|Sprint) && difficulty()==AgainstAllOdds);
             assert(priorTrigger(old)==!primary);
             if(!primary) for(auto b:link.receivedBlasts.events) assert(!b.id);
             old.pos[0]+=2;
@@ -188,7 +192,7 @@ int main(int argc, char **argv) {
         }
         assert(launched);
         assert(silverWeapons());
-        assert(movementRules()==(Ads|Sprint));
+        assert(movementRules()==(Ads|Sprint) && difficulty()==AgainstAllOdds);
         printf("PASS transition %s %s on Naszran Town\n",argv[2],argv[3]);
         leave();
         return 0;
@@ -1626,6 +1630,23 @@ int main(int argc, char **argv) {
             assert(chatView().down[3] && !std::strcmp(chatView().lines[3],"P4 down"));
             assert(!guestView.healed[3] && !guestView.healed[2]);
             puts("PASS private green healing notice");
+            auto saved=roster[2];
+            roster[2].aim[0]=roster[2].aim[1]=0;roster[2].aim[2]=1;
+            roster[2].trigger=Down;
+            roster[2].magazine=loadout(17,248)|(4u<<15)|(3u<<30)|250u;
+            auto& spectator=roster[2];
+            assert(backWeapon(spectator)==17 && tossSerial(spectator)==248);
+            assert((spectator.magazine&MagazineMask)==250 && spectator.magazine>>30==3);
+            spectator.equipped=0;
+            assert(chatView().spectators.empty()); // free entry
+            spectator.equipped=Fallen;
+            assert(chatView().spectators=="RAVEN spectating you");
+            spectator.magazine=2u<<15;
+            assert(chatView().spectators.empty());
+            spectator.magazine=0;
+            assert(chatView().spectators.empty()); // self orbit
+            roster[2]=saved;
+            puts("PASS back weapon and grenade serial coexist with packs, watched seat and ammo");
             puts("PASS red death notices, name fallback, duplicate suppression and guest relay");
             resetChat();session=0;progress={};slot=0;
             puts("PASS eight host-only missions, chat edit/cancel, sender validation, dedup and relay");

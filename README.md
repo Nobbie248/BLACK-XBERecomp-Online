@@ -13,7 +13,7 @@
 - **Host migration** — Lose connection? No problem. The game automatically tries to reconnect. If the host drops out, a teammate can take over and keep the mission going.
 - **Shared campaign** — Complete objectives, collect intel and finish missions together. Any player can skip a cutscene.
 - **World sync** — Share enemy waves, allied NPCs, destruction, pickups and weapons dropped during swaps.
-- **Squad healing** — See each teammate’s health and remaining health packs under their name. Aim at an injured teammate up close and hold the heal button for half a second to use one of your packs on them.
+- **Squad healing** — See each teammate’s distance, health and remaining health packs on their name tag. Aim at an injured teammate up close and hold the heal button for half a second to use one of your packs on them.
 - **Spectating and respawns** — After you die, the camera stays with you for a short time before switching to a teammate. Cycle through living players and confirm a safe spawn once the five-second countdown ends.
 - **Squad tools** — Text chat, down alerts and a scoreboard showing kills, deaths, ping and remaining respawns.
 
@@ -36,7 +36,7 @@ Everyone needs the same co-op build and their own game files. We test with the *
 Server games use Epic Online Services for device sign-in, lobby discovery and peer connections with relay fallback. LAN works independently. For build requirements, see [co-op setup](COOP.md#internet-hosting).
 
 1. Open **Co-op** and choose **Server** for online play or **LAN** for a local game.
-2. To host, choose **Host Game**. For online play, choose **Public** or **Private**. Create the game, set the mission and squad rules, then select **Start Mission**. For a private game, share the six-character lobby code with your friends.
+2. To host, choose **Host Game**. For online play, choose **Public** or **Private**. Create the game, set the mission, difficulty and squad rules, then select **Start Mission**. For a private game, share the six-character lobby code with your friends.
 3. To join, choose **Join Game**. Scroll with the mouse wheel, arrow keys or D-pad and select a game by name.
    - **Private online game** — Select **Join by Code** at the bottom of the list and enter the six-character code. This works even when no public games are listed.
    - **LAN** — If the game doesn’t appear, go back to **LAN > Direct IP** and enter the host’s local address.

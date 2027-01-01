@@ -33,6 +33,6 @@ void browse();
 void publish(std::string name,bool hidden,unsigned map,unsigned skill,unsigned seats);
 void joinRoom(std::string id,bool byCode);
 void cancelRoom();
-void updateLobby(unsigned map,unsigned respawns,bool fire,bool silver,unsigned movement);
+void updateLobby(unsigned map,unsigned respawns,bool fire,bool silver,unsigned movement,unsigned skill);
 void updatePing(unsigned ping);
 }

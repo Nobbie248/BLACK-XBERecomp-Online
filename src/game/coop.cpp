@@ -288,6 +288,10 @@ static std::atomic<bool> pauseOpen{}, ending{};
 static std::atomic<unsigned> choice{},limit{},used{};
 static std::atomic<unsigned> sessionSkill{1},sessionSeats{4};
 unsigned difficulty() {return sessionSkill.load();}
+void changeDifficulty(int step) {
+    if(seat()!=1 || !step) return;
+    sessionSkill=(difficulty()+(step<0?AgainstAllOdds:1))%(AgainstAllOdds+1);
+}
 bool againstAllOdds() {return seat()!=0 && difficulty()==AgainstAllOdds;}
 unsigned playerLimit() {return sessionSeats.load();}
 // Bit 23 follows the seven-bit respawn limit in a lobby hello. Use the
@@ -1801,6 +1805,14 @@ void healedBy(int seat) {
 ChatView chatView(){
     std::lock_guard lock(gate);
     ChatView v{};v.editing=typing();
+    if(slot && !localScoreFallen) for(int i=0;i<4;++i) {
+        const auto& p=roster[i];
+        if(i+1==slot || !valid(p) || !(p.equipped&Fallen) || !(p.trigger&Down) ||
+           watchedSeat(p)!=unsigned(slot.load())) continue;
+        if(!v.spectators.empty()) v.spectators+=", ";
+        v.spectators+=label(i+1);
+    }
+    if(!v.spectators.empty()) v.spectators+=" spectating you";
     std::memcpy(v.draft,draft,sizeof(draft));
     for(int i=0;i<4;i++) if(chat[i].msg.sequence &&
        (v.editing || Clock::now()-chat[i].at<std::chrono::seconds(9))) {
@@ -1867,7 +1879,7 @@ void beginResults(unsigned mission,bool passed){
     else nextState=ReturnLobby;
     choice=map;
 #ifdef BLACK_ONLINE
-    if(online::active()) online::updateLobby(map,respawnLimit(),friendlyFire(),silverWeapons(),movementRules());
+    if(online::active()) online::updateLobby(map,respawnLimit(),friendlyFire(),silverWeapons(),movementRules(),difficulty());
 #endif
 }
 static void answerLan(SOCKET sock,const sockaddr_in& from,const Packet& in,Clock::time_point now) {
@@ -3976,7 +3988,8 @@ void update(const Pose &local, const float *view, const float *proj) {
     localScoreFallen=(sample.equipped&Fallen)!=0;
     if(weaponReload && !spectating()) sample.equipped|=Reloading;
     sample.shots = shots;
-    sample.magazine = (magazine&0x3fffffffu) | (local.magazine&0xc0000000u);
+    sample.magazine = (magazine&MagazineMask) | (local.magazine&~MagazineMask);
+    if(localScoreFallen && watching() && !selfOrbit()) sample.magazine|=unsigned(watching())<<15;
     sample.clip = clip;
     sample.fireStarts = fireStarts;
     pump(sample, now);
@@ -4016,7 +4029,13 @@ void update(const Pose &local, const float *view, const float *proj) {
         }
         markers[i].vitality=p.vitality;
         markers[i].packs=p.magazine>>30;
-        markers[i].visible = valid(p) && !(p.trigger&Down) && !spectating() && project(motionView[i].shown.eye, view, proj, markers[i]);
+        const auto& eye=motionView[i].shown.eye;
+        const float tag[]={eye[0],eye[1]+.29f,eye[2]};
+        markers[i].visible = valid(p) && !(p.trigger&Down) && !spectating() && project(tag,view,proj,markers[i]);
+        if(markers[i].visible) {
+            float distance=std::hypot(eye[0]-local.eye[0],eye[1]-local.eye[1],eye[2]-local.eye[2]);
+            markers[i].metres=unsigned(std::round(std::clamp(distance,1.f,9999.f)));
+        }
         markers[i].firing = now < flash[i];
     }
     static auto trace = std::getenv("BLACK_TRACE");
@@ -4044,7 +4063,7 @@ void update(const Pose &local, const float *view, const float *proj) {
                          l.seq, l.received, local.eye[0], local.eye[1], local.eye[2], local.aim[0], local.aim[1],
                          local.aim[2], sample.trigger&1u, clip, fireStarts, l.remote.eye[0], l.remote.eye[1],
                          l.remote.eye[2], l.remote.clip, l.remote.fireStarts, shots, magazine, l.remote.shots,
-                         l.remote.magazine&0x3fffffffu, l.remote.aim[0], l.remote.aim[1], l.remote.aim[2], sample.family,
+                         l.remote.magazine&MagazineMask, l.remote.aim[0], l.remote.aim[1], l.remote.aim[2], sample.family,
                          l.remote.family);
             if (auto r = std::fopen("roster.txt", "a")) {
                 std::fprintf(r, "%d %u", seat(), mask);

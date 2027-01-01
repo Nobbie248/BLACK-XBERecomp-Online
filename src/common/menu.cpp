@@ -1033,13 +1033,20 @@ static LinkHud UpdateReconnect(const coop::Lobby& lobby) {
 static void DrawSquadChat(ImVec2 screen) {
     if (!coop::seat() || coop::showingScores() || MenuOpen() || screen.x<=0 || screen.y<=0) return;
     auto chat=coop::chatView();
-    if (!chat.editing && !chat.lines[0][0] && !chat.lines[1][0] &&
-        !chat.lines[2][0] && !chat.lines[3][0]) return;
     auto* draw=ImGui::GetForegroundDrawList();
     auto* font=ImGui::GetFont();
     float size=std::max(12.f,std::round(screen.y/54.f));
     // Keep menu chat in the left margin, clear of the Flash buttons.
     bool menu=!coop::inMission() || coop::pausePage() || coop::endScreen();
+    if(!menu && !coop::spectating() && !chat.spectators.empty()) {
+        auto text=chat.spectators.c_str();
+        float w=font->CalcTextSizeA(size,screen.x,0,text).x;
+        float left=std::round((screen.x-w)*.5f), top=std::round(screen.y*.94f-size);
+        draw->AddText(font,size,{left+1,top+1},IM_COL32(0,0,0,240),text);
+        draw->AddText(font,size,{left,top},IM_COL32(247,247,233,255),text);
+    }
+    if (!chat.editing && !chat.lines[0][0] && !chat.lines[1][0] &&
+        !chat.lines[2][0] && !chat.lines[3][0]) return;
     float x=std::round(screen.x*(menu?.02f:.03f));
     float width=menu?std::round(screen.x*.32f):screen.x-2*x;
     auto height=[&](const char* text){return font->CalcTextSizeA(size,screen.x*100,width,text).y;};

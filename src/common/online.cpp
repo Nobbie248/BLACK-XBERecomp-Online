@@ -208,7 +208,7 @@ struct Result {
 struct Service {
     std::mutex mutex;
     Task task;
-    unsigned generation=0,epoch=0,seat=0,level=0,lives=0,latency=0;
+    unsigned generation=0,epoch=0,seat=0,level=0,lives=0,latency=0,advertisedSkill=1;
     bool fire=false,silver=false;
     unsigned movement=0;
     Directory view;
@@ -287,7 +287,7 @@ struct Service {
     void submit(Task next,unsigned map=0,unsigned count=0){
         nearby.clear();scan={};
         banned.clear();removed=false;nextKick={};
-        promote={};promotionError=false;changedSeat=0;++generation;task=next;level=map;lives=count;fire=silver=false;movement=0;latency=0;seat=0;
+        promote={};promotionError=false;changedSeat=0;++generation;task=next;advertisedSkill=next.skill;level=map;lives=count;fire=silver=false;movement=0;latency=0;seat=0;
         for(auto& c:channels)c={};
         view={};view.busy=task.kind!=Task::Idle;
         view.message=task.kind==Task::Browse?"SEARCHING":task.kind==Task::Host?"CREATING GAME":"JOINING";
@@ -510,7 +510,7 @@ void Service::refresh(){
         hostSlot.acquire();
         session={Task::Host,clean(d.get("title")),task.hidden,d.number("skill",coop::AgainstAllOdds),
                  d.info->MaxMembers,room};
-        task=session;
+        task=session;advertisedSkill=session.skill;
         level=d.number("mission",7);lives=d.number("lives",99);fire=d.number("fire",1)!=0;silver=d.number("silver",1)!=0;
         movement=d.number("movement",coop::MovementMask);
         // Reserve our former seat for the outgoing owner if still present.
@@ -578,11 +578,11 @@ void Service::refresh(){
                 priv?EOS_ELobbyAttributeVisibility::EOS_LAT_PRIVATE:EOS_ELobbyAttributeVisibility::EOS_LAT_PUBLIC};
             check(EOS_LobbyModification_AddAttribute(mod.h,&add));
         };
-        unsigned m,r,p,rules;bool ff,sw;
-        {std::lock_guard lock(mutex);m=level;r=lives;p=latency;ff=fire;sw=silver;rules=movement;}
+        unsigned m,r,p,rules,skill;bool ff,sw;
+        {std::lock_guard lock(mutex);m=level;r=lives;p=latency;ff=fire;sw=silver;rules=movement;skill=advertisedSkill;}
         put("build",BLACK_COOP_BUILD);
         put("localPlayers",std::to_string(localCount));
-        put("title",session.arg);put("room",std::to_string(next.room));put("skill",std::to_string(session.skill));
+        put("title",session.arg);put("room",std::to_string(next.room));put("skill",std::to_string(skill));
         put("mission",std::to_string(m));put("lives",std::to_string(r));put("ping",std::to_string(p));put("fire",ff?"1":"0");
         put("silver",sw?"1":"0");
         put("movement",std::to_string(rules));
@@ -680,7 +680,7 @@ void Service::pump(){
             std::memcpy(record.name,session.arg.data(),std::min<size_t>(12,session.arg.size()));
             record.limit=session.seats;record.count=1;
             for(auto& channel:channels)if(channel.peer || channel.local)++record.count;
-            record.map=level;record.skill=session.skill;record.lives=lives;
+            record.map=level;record.skill=advertisedSkill;record.lives=lives;
             record.build=coopbuild::id;record.rules=unsigned(fire)|(unsigned(silver)<<1)|(movement<<2);record.ping=std::min(latency,9999u);
             desktop.publish(record);
             advertise=Clock::now()+250ms;
@@ -914,9 +914,9 @@ unsigned takeOwnerChange(){
     service.changedSeat=0;
     return result;
 }
-void updateLobby(unsigned m,unsigned lives,bool fire,bool silver,unsigned movement){
+void updateLobby(unsigned m,unsigned lives,bool fire,bool silver,unsigned movement,unsigned skill){
     std::lock_guard lock(service.mutex);
-    service.level=m;service.lives=lives;service.fire=fire;service.silver=silver;service.movement=movement;
+    service.level=m;service.lives=lives;service.fire=fire;service.silver=silver;service.movement=movement;service.advertisedSkill=skill;
 }
 void updatePing(unsigned ping){std::lock_guard lock(service.mutex);service.latency=ping;}
 std::string status(){
@@ -960,7 +960,7 @@ void browse(){}
 void publish(std::string,bool,unsigned,unsigned,unsigned){}
 void joinRoom(std::string,bool){}
 void cancelRoom(){}
-void updateLobby(unsigned,unsigned,bool,bool,unsigned){}
+void updateLobby(unsigned,unsigned,bool,bool,unsigned,unsigned){}
 std::string status(){return {};}
 std::string connection(){return {};}
 }

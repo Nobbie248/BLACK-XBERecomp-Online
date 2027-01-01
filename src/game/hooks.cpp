@@ -1114,6 +1114,11 @@ static void FriendlyHits(X86Context ctx,coop::Pose& me,uint32_t p) {
     }
 }
 static uint32_t heldLife;
+struct HealContact {
+    uint32_t patient,medic;
+    LifeClock::time_point until;
+};
+static HealContact healContact[4]{};
 static LifeClock::time_point aidUntil;
 // The native pack widget starts both health animations at the 4 -> 5
 // transition (13795C), independently of the Flash ReloadHealth event.
@@ -1149,6 +1154,26 @@ static void PlayTeamHealSound(X86Context call) {
     call.eax=6;
     CallGuest(call,0x149340,{0});
 }
+static void PeerInventory(coop::Pose& me,uint32_t player) {
+    // Only the two native inventory slots count. A discarded pickup is not a swap.
+    auto slots=R32(player+0x298),gun=R32(player+0x29c);
+    unsigned other=0;
+    if(slots && gun && G<uint8_t>(player+0x2ba)==2) {
+        auto a=R32(slots),b=R32(slots+4);
+        auto spare=a==gun?b:b==gun?a:0;
+        if(spare && spare!=gun && R32(spare+0xf0)==player && G<uint8_t>(spare)<17)
+            other=1+G<uint8_t>(spare);
+    }
+    static unsigned serial=0;
+    static uint32_t life=0;
+    // Native hand grenade request (1EFF4B). Count a hold once, independently
+    // of the rifle and underbarrel launcher. Repeat the serial through loss.
+    static bool throwing=false;
+    bool active=R32(player+0x32c)==18 || (gun && R32(gun+0xd8)==13);
+    if(life==me.aid.life && active && !throwing) ++serial;
+    throwing=active;life=me.aid.life;
+    me.magazine|=coop::loadout(other,serial);
+}
 static void TeamHealth(X86Context ctx,coop::Pose& me,uint32_t player) {
     using Action=coop::PackAction;
     auto action=coop::packAction();
@@ -1156,16 +1181,24 @@ static void TeamHealth(X86Context ctx,coop::Pose& me,uint32_t player) {
     auto& packs=G<uint8_t>(player+0x8e1);
     if(!(hp>0 && fullHealth>0) || localFallen) return;
     auto now=LifeClock::now();
-    if(!aid.life) aid.life=uint32_t(now.time_since_epoch().count())|1u;
+    if(!aid.life) {
+        aid.life=uint32_t(now.time_since_epoch().count())|1u;
+        for(auto& contact:healContact) contact={};
+    }
     if(now>=aidUntil) aid.request=aid.target=0;
     bool canAim=!coop::pausePage() && !coop::typing() && !app::MenuOpen();
     if(!canAim) action=Action::Idle;
     float best=.90f;
     uint32_t candidate=0;
+    // Lock by life, not seat. A respawn or replacement cannot inherit the hold.
+    bool locked=false;
     for(int seat=1;seat<=4;seat++) {
         coop::Pose peer{};
-        if(seat==coop::seat() || !coop::sameArea(seat) || !coop::seatPose(seat,peer) ||
+        if(seat==coop::seat() || !coop::seatPose(seat,peer) ||
            (peer.trigger&coop::Down) || !peer.aid.life) continue;
+        bool nearby=coop::sameArea(seat);
+        bool injured=peer.vitality>0 && peer.vitality<1;
+        if(peer.aid.life==heldLife && injured && heldLife!=0xffffffffu) locked=true;
         auto& reply=aid.reply[seat-1];
         bool incoming=peer.aid.target==aid.life && peer.aid.request &&
             (reply&0x7fffffffu)!=peer.aid.request;
@@ -1182,9 +1215,19 @@ static void TeamHealth(X86Context ctx,coop::Pose& me,uint32_t player) {
         }
         float distance=0;
         for(int j=0;j<3;j++) {float d=peer.eye[j]-me.eye[j];distance+=d*d;}
+        // Keep evidence of contact through the 500 ms hold and network transit.
+        // A real request carries the same life ID advertised at the start.
+        auto& recent=healContact[seat-1];
+        bool close=nearby && distance<=9.f;
+        if(close && hp<fullHealth && !peer.aid.request &&
+           (peer.aid.target==aid.life || now>=recent.until) &&
+           ClearWorldPath(ctx,peer.eye,me.eye))
+            recent={aid.life,peer.aid.life,now+std::chrono::milliseconds(peer.aid.target==aid.life?1500:800)};
         if(incoming) {
             reply=peer.aid.request|0x80000000u;
-            if(distance<=9.f && hp<fullHealth && ClearWorldPath(ctx,peer.eye,me.eye)) {
+            bool contact=recent.patient==aid.life && recent.medic==peer.aid.life && now<recent.until;
+            recent={};
+            if(hp<fullHealth && (contact || (close && ClearWorldPath(ctx,peer.eye,me.eye)))) {
                 float ratio=hp/fullHealth;
                 hp=coop::againstAllOdds()?fullHealth:fullHealth*std::sqrt(std::min(1.f,ratio*ratio+.5f));
                 PlayTeamHealSound(ctx);
@@ -1201,8 +1244,7 @@ static void TeamHealth(X86Context ctx,coop::Pose& me,uint32_t player) {
                 combatLog("team heal from P%d hp %.1f\n",seat,hp);
             }
         }
-        if(!canAim || distance>6.25f ||
-           !(peer.vitality>0 && peer.vitality<1) || !packs || aid.request) continue;
+        if(heldLife || !canAim || !nearby || distance>6.25f || !injured || !packs || aid.request) continue;
         float aim=best;
         // Score the head and torso so looking at a crouching teammate works too.
         for(float drop:{0.f,.35f,.7f}) {
@@ -1216,7 +1258,7 @@ static void TeamHealth(X86Context ctx,coop::Pose& me,uint32_t player) {
         }
         if(aim>best && ClearWorldPath(ctx,me.eye,peer.eye)) {best=aim;candidate=peer.aid.life;}
     }
-    bool give=action==Action::Give && candidate && heldLife==candidate;
+    bool give=action==Action::Give && locked;
     if((give || action==Action::Self) && packs && !aid.request) {
         auto count=packs;
         auto call=ctx;
@@ -1227,7 +1269,7 @@ static void TeamHealth(X86Context ctx,coop::Pose& me,uint32_t player) {
             auto value=CallGuest(call,0xe87b0,{});
             call.eax=G<uint32_t>(0x2d199c)+0x38c9;
             CallGuest(call,0x101260,{0x28f274,0,1,value});
-            aid.target=candidate;
+            aid.target=heldLife;
             aid.request=(uint32_t(now.time_since_epoch().count())&0x7fffffffu)|1u;
             aidUntil=now+std::chrono::seconds(3);
         } else {
@@ -1239,10 +1281,11 @@ static void TeamHealth(X86Context ctx,coop::Pose& me,uint32_t player) {
     }
     if(action==Action::Holding) {
         if(!heldLife) heldLife=candidate?candidate:0xffffffffu;
-        if(heldLife!=candidate) heldLife=0xffffffffu;
+        else if(!locked) heldLife=0xffffffffu;
     } else heldLife=0;
-    showHealPrompt=packs && candidate && !aid.request && (!heldLife || heldLife==candidate);
+    showHealPrompt=packs && (candidate || locked) && !aid.request;
     me.aid=aid;
+    if(heldLife && heldLife!=0xffffffffu && !aid.request) me.aid.target=heldLife;
     // Upper two bits of the magazine word carry the teammate pack count.
     me.magazine=uint32_t(std::min<unsigned>(packs,3))<<30;
     me.vitality=std::clamp(hp/fullHealth,0.f,1.f);
@@ -1373,6 +1416,7 @@ void CoopLife(X86Context ctx,coop::Pose& pose) {
         waitingForTerrain=false;
         fullHealth=coop::againstAllOdds()?coop::OddsHealth:std::max(fullHealth,G<float>(p+0x2f0));
         TeamHealth(ctx,pose,p);
+        PeerInventory(pose,p);
         FriendlyHits(ctx,pose,p);
         // Damage belongs to the live player, independent of NPC animation
         // evaluation or whether any local enemy is currently streamed in.
@@ -3354,7 +3398,28 @@ X86_FUNC(sub_001ED1E0) {
     if(local && before-G<float>(player+0x2f0)>=120.f && G<float>(player+0x2f0)>0)
         ++localHeavyHitSerial;
 }
+struct HandAction {
+    uint32_t life=0,spare=0,throwId=0;
+    LifeClock::time_point swap{},toss{};
+    static float age(LifeClock::time_point start) {
+        return start==LifeClock::time_point{}?10.f:std::chrono::duration<float>(LifeClock::now()-start).count();
+    }
+    void observe(const coop::Pose& peer,unsigned held) {
+        auto other=coop::backWeapon(peer),id=coop::tossSerial(peer);
+        if(!life || life!=peer.aid.life || (peer.trigger&coop::Down)) {
+            swap=toss={};
+        } else if(id!=throwId) {
+            swap={};toss=LifeClock::now();
+        } else if(spare && other!=spare && other==held) {
+            toss={};swap=LifeClock::now();
+        }
+        life=peer.aid.life;spare=other;throwId=id;
+    }
+    bool reaching() const {return age(swap)<.36f;}
+    bool busy() const {return age(swap)<.82f || age(toss)<.8f;}
+};
 struct PeerAnimation {
+    HandAction hands;
     float health=0;
     bool flinch=false, reloading=false;
     uint16_t heavyHitSerial=0;
@@ -3486,7 +3551,7 @@ static void LightHitPose(uint32_t pose,const PeerAnimation& hit,const coop::Pose
 }
 // The native soldier aims from low ready. Lift both wrists together,
 // keeping the firing socket orientation and each arm's two segment lengths.
-static void AimArm(uint32_t pose,unsigned shoulder,pistolPose::Vec lift) {
+static void AimArm(uint32_t pose,unsigned shoulder,pistolPose::Vec lift,pistolPose::Vec pole={}) {
     using namespace pistolPose;
     const auto wrist=pose+64*(shoulder+4);
     const Vec start=read(pose+64*shoulder+48);
@@ -3497,7 +3562,7 @@ static void AimArm(uint32_t pose,unsigned shoulder,pistolPose::Vec lift) {
     const float length=std::sqrt(target.dot(target));
     if(!(a>.15f && a<.45f && b>.15f && b<.45f && length>.05f)) return;
     const Vec axis=target*(1.f/length);
-    const Vec side=upper-axis*axis.dot(upper);
+    const Vec side=upper+pole-axis*axis.dot(upper+pole);
     float sideLen=std::sqrt(side.dot(side));
     if(!(sideLen>.001f)) return;
     float d=std::clamp(length,std::abs(a-b)+.001f,a+b-.001f);
@@ -3555,6 +3620,59 @@ static void SquadStance(uint32_t pose,const coop::Pose& peer) {
         }
     }
 }
+struct SlingFrame { pistolPose::Vec grip,side,up,front; };
+static SlingFrame BackFrame(uint32_t pose) {
+    using namespace pistolPose;
+    auto unit=[](Vec v){return v*(1.f/std::sqrt(std::max(v.dot(v),.00001f)));};
+    auto hip=read(pose+64+48),neck=read(pose+64*15+48);
+    Vec up=unit(neck-hip),side=unit(read(pose+64*20+48)-read(pose+64*19+48));
+    Vec front=unit(side.cross(up));
+    side=unit(up.cross(front));
+    return {hip+(neck-hip)*.85f-front*.306f-side*.218f,side,up,front};
+}
+// Reach with the same two-link solver as ADS. Rotate the firing wrist
+// before the game samples its gun socket. Never run NPC grenade scripts.
+static void SquadHands(uint32_t pose,const HandAction& hands) {
+    using namespace pistolPose;
+    if(!hands.busy()) return;
+    auto [grip,side,up,front]=BackFrame(pose);
+    auto ease=[](float x){x=std::clamp(x,0.f,1.f);return x*x*(3.f-2.f*x);};
+    auto right=pose+64*23;
+    auto left=read(pose+64*24+48);
+    float t=HandAction::age(hands.swap);
+    float angle;
+    if(t<.82f) {
+        float reach=ease(t/.36f)*(1.f-ease((t-.37f)/.45f));
+        float arc=4*reach*(1-reach);
+        Vec palm=read(right+48);
+        AimArm(pose,19,(grip-palm)*reach+(up*.31f-side*.22f)*arc,
+               (up*.46f-side*.38f)*reach);
+        AimArm(pose,20,(up*(-.23f)+side*.12f-front*.19f)*reach);
+        angle=2.38f*reach;
+    } else {
+        t=HandAction::age(hands.toss);
+        Vec shoulder=read(pose+64*20+48);
+        Vec cock=shoulder+up*.32f+side*.16f-front*.21f;
+        Vec release=shoulder+up*.30f+front*.49f+side*.08f;
+        Vec follow=shoulder-up*.23f+front*.44f-side*.12f;
+        auto mix=[](Vec a,Vec b,float k){return a+(b-a)*k;};
+        Vec hand=mix(left,cock,ease(t/.135f));
+        hand=mix(hand,release,ease((t-.135f)/.115f));
+        hand=mix(hand,follow,ease((t-.25f)/.19f));
+        hand=mix(hand,left,ease((t-.44f)/.36f));
+        AimArm(pose,20,hand-left,side*(.24f*ease(t/.12f)*(1-ease((t-.3f)/.24f))));
+        float lower=ease(t/.21f)*(1-ease((t-.46f)/.34f));
+        AimArm(pose,19,(up*(-.13f)-side*.09f)*lower);
+        angle=.41f*lower;
+    }
+    float c=std::cos(angle),s=std::sin(angle);
+    for(int i=0;i<3;i++) {
+        auto at=right+16*i;
+        Vec v=read(at);
+        G<float>(at+4)=c*v.y-s*v.z;
+        G<float>(at+8)=s*v.y+c*v.z;
+    }
+}
 // 16DA0 computes the weapon socket from the active bone palette via
 // 96760. Install the shared palette before attachments are evaluated.
 X86_EXTERN_FUNC(__imp__sub_00016DA0);
@@ -3608,6 +3726,7 @@ X86_FUNC(sub_00016DA0) {
             if(state && G<uint16_t>(state+0x5e)==25 && R32(state+0x50) &&
                (extra?coop::seatPose(extra,peer):coop::soldierPose(peer))) {
                 SquadStance(R32(state+0x50),peer);
+                SquadHands(R32(state+0x50),hit.hands);
                 if(hit.recoil!=LifeClock::time_point{}) LightHitPose(R32(state+0x50),hit,peer);
             }
         }
@@ -3623,7 +3742,7 @@ X86_FUNC(sub_0017F670) {
     int extra=extraSeat(actor);
     if (!extra && (actor!=netActor || !PrimaryLive())) return;
     uint32_t gun=R32(actor+0x29c), state=R32(ac+0x54);
-    if (!gun || !state || G<uint16_t>(state+0x5e)!=25) return;
+    if (!gun || !state || G<uint16_t>(state+0x5e)!=25 || animations[ActorSeat(actor)].hands.busy()) return;
     const auto weapon=G<uint8_t>(gun);
     coop::Pose peer{};
     if (!(extra?coop::seatPose(extra,peer):coop::remotePose(peer,0))) return;
@@ -5709,6 +5828,60 @@ static void PeerSilencer(int seat,uint32_t actor,unsigned weapon,bool on) {
     W32(attachment+12,copy);
     combatLog("silencer P%d weapon %u mesh %x vertices %u\n",seat,weapon,mesh,nv);
 }
+// Native attachment rendering, with a separate socket for each squadmate.
+// Never insert a fake gun into the simulation, inventory or drop lists.
+X86_EXTERN_FUNC(__imp__sub_001C6110);
+X86_FUNC(sub_001C6110) {
+    auto actor=R32(ctx.esp+4),lod=R32(ctx.esp+8);
+    __imp__sub_001C6110(ctx,base);
+    if(!coop::useAlly() || !actor || actor==Player() || R32(actor+0x384)) return;
+    unsigned seat=ActorSeat(actor);
+    coop::Pose peer{};
+    if(!seat || seat>4 || !coop::seatPose(seat,peer) || (peer.trigger&coop::Down)) return;
+    auto controller=R32(actor+0x328),state=controller?R32(controller+0x54):0;
+    auto pose=state?R32(state+0x50):0;
+    if(!pose || G<uint16_t>(state+0x5e)!=25) return;
+    auto id=coop::backWeapon(peer);
+    if(animations[seat].hands.reaching()) id=peer.equipped&255;
+    auto manager=R32(0x2d12d0),table=manager?R32(manager):0;
+    auto gun=R32(actor+0x29c);
+    if(!id || id>17 || !table || id>G<uint8_t>(table+1) || !R32(table+4) ||
+       !gun || id-1==G<uint8_t>(gun)) return;
+    auto def=R32(table+4)+(id-1)*32;
+    if(!R32(def+8)) return;
+    static uint32_t storage[5]{};
+    auto& scratch=storage[seat];
+    if(!scratch) {
+        scratch=mem::AllocSystem(0x500,16);
+        if(scratch) std::memset(HostPtr(scratch),0,0x500);
+    }
+    if(!scratch) return;
+    auto socket=scratch+0x400,matrix=socket+0x80;
+    // Use the current level's gun bank (including silver variants). The
+    // resolver writes through actor+258 and also sets actor flags, so give
+    // it private scratch. Never keep a mesh pointer across a streaming change.
+    W32(scratch+0x258,socket);
+    W32(socket+8,matrix-64);
+    W32(socket+12,0);
+    G<uint8_t>(socket+0x19)=0;
+    G<uint8_t>(socket+0x1a)=1;
+    auto call=ctx;
+    call.ebx=scratch;
+    CallGuest(call,0x1c5cd0,{R32(def),R32(def+4)});
+    if(!R32(socket+12)) return;
+    using namespace pistolPose;
+    auto [grip,side,up,front]=BackFrame(pose);
+    auto root=actor+0x70;
+    auto world=[&](Vec v){return read(root)*v.x+read(root+16)*v.y+read(root+32)*v.z;};
+    Vec forward=side*.6f-up*.8f,top=up*.6f+side*.8f;
+    Vec rows[]={world(top.cross(forward)),world(top),world(forward),world(grip)+read(root+48)};
+    for(int i=0;i<4;++i) {
+        std::memcpy(HostPtr(matrix+16*i),&rows[i],12);
+        G<float>(matrix+16*i+12)=i==3?1.f:0.f;
+    }
+    call.eax=socket;
+    CallGuest(call,0x1c3ce0,{lod,actor+0x2c8});
+}
 static void EquipPeer(X86Context ctx, uint32_t gun, const coop::Combat& peer,uint32_t actor) {
     if (!peer.armed || R32(gun+0xf0)!=actor || peer.weapon==G<uint8_t>(gun)) return;
     uint32_t manager=R32(0x2d12d0), table=R32(manager);
@@ -5821,6 +5994,7 @@ static void PeerMuzzle(X86Context ctx,uint32_t gun,unsigned weapon,bool suppress
 static void ReplayRounds(X86Context ctx, uint32_t actor, const coop::Pose& peer,int source) {
     auto gun=R32(actor+0x29c);
     auto& state=animations[source];
+    state.hands.observe(peer,gun?1u+G<uint8_t>(gun):0u);
     auto& last=state.round;
     coop::Combat data{};
     if (!coop::readCombat(data,source)) return;
@@ -5837,7 +6011,7 @@ static void ReplayRounds(X86Context ctx, uint32_t actor, const coop::Pose& peer,
         state.health=G<float>(actor+0x2f0)=data.health;
     }
     if(!gun || !R32(gun+0xf4)) return;
-    EquipPeer(ctx,gun,data,actor);
+    if(!state.hands.reaching()) EquipPeer(ctx,gun,data,actor);
     if(data.armed && data.weapon==G<uint8_t>(gun) && R32(gun+0xf0)==actor)
         PeerSilencer(source,actor,data.weapon,(data.armed&coop::SuppressorAttached)!=0);
     if (!R32(gun+0xf4)) return;
