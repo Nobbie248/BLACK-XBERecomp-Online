@@ -3415,8 +3415,15 @@ struct HandAction {
         }
         life=peer.aid.life;spare=other;throwId=id;
     }
-    bool reaching() const {return age(swap)<.36f;}
-    bool busy() const {return age(swap)<.82f || age(toss)<.8f;}
+    static constexpr float handoff=.36f,swapEnd=.82f;
+    bool reaching() const {return age(swap)<handoff;}
+    float swapWeight() const {
+        float t=age(swap);
+        // Hold the grip across the frame where the native socket changes.
+        constexpr float hold=.025f;
+        float k=std::clamp(std::min(t/(handoff-hold),(swapEnd-t)/(swapEnd-handoff-hold)),0.f,1.f);
+        return k*k*(3.f-2.f*k);
+    }
 };
 struct PeerAnimation {
     HandAction hands;
@@ -3501,7 +3508,9 @@ static void bend(uint32_t pose, unsigned joint, Vec target) {
     float length=std::sqrt(axis.dot(axis));
     if (!(length>.15f && length<.45f)) return;
     axis=axis*(1/length);
-    target=target*(1/std::sqrt(target.dot(target)));
+    float targetLength=std::sqrt(target.dot(target));
+    if(!(targetLength>.0001f)) return;
+    target=target*(1/targetLength);
     Vec v=axis.cross(target);
     float denom=1+axis.dot(target);
     if (denom<.001f) return;
@@ -3549,6 +3558,23 @@ static void LightHitPose(uint32_t pose,const PeerAnimation& hit,const coop::Pose
         }
     }
 }
+// Solve a wrist position in the plane of the preferred elbow direction.
+static bool SolveArm(pistolPose::Vec upper,pistolPose::Vec lower,pistolPose::Vec target,
+                     pistolPose::Vec pole,pistolPose::Vec& elbow,pistolPose::Vec& forearm) {
+    using namespace pistolPose;
+    const float a=std::sqrt(upper.dot(upper)), b=std::sqrt(lower.dot(lower));
+    const float length=std::sqrt(target.dot(target));
+    if(!(a>.15f && a<.45f && b>.15f && b<.45f && length>.05f)) return false;
+    const Vec axis=target*(1.f/length);
+    const Vec side=pole-axis*axis.dot(pole);
+    float sideLen=std::sqrt(side.dot(side));
+    if(!(sideLen>.001f)) return false;
+    float d=std::clamp(length,std::abs(a-b)+.001f,a+b-.001f);
+    float along=(a*a-b*b+d*d)/(2*d);
+    elbow=axis*along+side*(std::sqrt(std::max(0.f,a*a-along*along))/sideLen);
+    forearm=axis*d-elbow;
+    return true;
+}
 // The native soldier aims from low ready. Lift both wrists together,
 // keeping the firing socket orientation and each arm's two segment lengths.
 static void AimArm(uint32_t pose,unsigned shoulder,pistolPose::Vec lift,pistolPose::Vec pole={}) {
@@ -3557,21 +3583,12 @@ static void AimArm(uint32_t pose,unsigned shoulder,pistolPose::Vec lift,pistolPo
     const Vec start=read(pose+64*shoulder+48);
     const Vec upper=read(pose+64*(shoulder+2)+48)-start;
     const Vec reach=read(wrist+48)-start;
-    const Vec lower=reach-upper, target=reach+lift;
-    const float a=std::sqrt(upper.dot(upper)), b=std::sqrt(lower.dot(lower));
-    const float length=std::sqrt(target.dot(target));
-    if(!(a>.15f && a<.45f && b>.15f && b<.45f && length>.05f)) return;
-    const Vec axis=target*(1.f/length);
-    const Vec side=upper+pole-axis*axis.dot(upper+pole);
-    float sideLen=std::sqrt(side.dot(side));
-    if(!(sideLen>.001f)) return;
-    float d=std::clamp(length,std::abs(a-b)+.001f,a+b-.001f);
-    float along=(a*a-b*b+d*d)/(2*d);
-    Vec elbow=axis*along+side*(std::sqrt(std::max(0.f,a*a-along*along))/sideLen);
+    Vec elbow,forearm;
+    if(!SolveArm(upper,reach-upper,reach+lift,upper+pole,elbow,forearm)) return;
     float orientation[12];
     std::memcpy(orientation,HostPtr(wrist),sizeof(orientation));
     bend(pose,shoulder,elbow);
-    bend(pose,shoulder+2,axis*d-elbow);
+    bend(pose,shoulder+2,forearm);
     std::memcpy(HostPtr(wrist),orientation,sizeof(orientation));
 }
 
@@ -3620,7 +3637,13 @@ static void SquadStance(uint32_t pose,const coop::Pose& peer) {
         }
     }
 }
-struct SlingFrame { pistolPose::Vec grip,side,up,front; };
+struct SlingFrame {
+    using Vec=pistolPose::Vec;
+    Vec grip,side,up,front;
+    Vec slope() const {return up*.9972f+front*.0748f;}
+    Vec muzzle() const {return side*.53f-slope()*.848f;}
+    Vec top() const {return slope()*.53f+side*.848f;}
+};
 static SlingFrame BackFrame(uint32_t pose) {
     using namespace pistolPose;
     // The pack follows the upper spine. The shoulder line twists separately
@@ -3630,41 +3653,72 @@ static SlingFrame BackFrame(uint32_t pose) {
     Vec grip=read(spine+48)+right*.174f+up*.070f+back*.278f;
     return {grip,right*(-1.f),up,back*(-1.f)};
 }
-// Reach with the same two-link solver as ADS. Rotate the firing wrist
-// before the game samples its gun socket. Never run NPC grenade scripts.
+// Move the gun around the outside of the shoulder, muzzle down. The same
+// socket must land on the sling on both sides of the inventory hand-off.
+static void SwapHands(uint32_t pose,const SlingFrame& pack,float weight) {
+    using namespace pistolPose;
+    using namespace DirectX;
+    auto shoulder=pose+64*19,elbow=pose+64*21,wrist=pose+64*23;
+    auto right=pack.side*(-1.f),up=pack.up,front=pack.front;
+    auto rotation=[](Vec x,Vec y,Vec z) {
+        XMMATRIX m(x.x,x.y,x.z,0,y.x,y.y,y.z,0,z.x,z.y,z.z,0,0,0,0,1);
+        return XMQuaternionNormalize(XMQuaternionRotationMatrix(m));
+    };
+    // Inverse of the Squad A rig's Gun_Loc transform in wrist coordinates.
+    auto hand=[&](Vec top,Vec barrel) {
+        Vec cross=top.cross(barrel);
+        return rotation(cross*(-.573f)-top*.708f+barrel*.413f,
+                        cross*.004f+top*.502f+barrel*.865f,
+                        cross*(-.819f)+top*.497f-barrel*.285f);
+    };
+    auto hold=rotation(read(wrist),read(wrist+16),read(wrist+32));
+    auto carry=hand(pack.side,front*.28f-up*.96f);
+    auto stow=hand(pack.top(),pack.muzzle());
+    auto axes=XMMatrixRotationQuaternion(stow);
+    auto vec=[](FXMVECTOR v){return Vec{XMVectorGetX(v),XMVectorGetY(v),XMVectorGetZ(v)};};
+    Vec target=pack.grip+vec(axes.r[0])*.053f-vec(axes.r[1])*.108f-vec(axes.r[2])*.009f;
+    // Blend the two limb directions separately. Interpolating the wrist
+    // directly across the shoulder makes the elbow fold back on itself.
+    Vec upper=read(elbow+48)-read(shoulder+48),lower=read(wrist+48)-read(elbow+48);
+    Vec span=target-read(shoulder+48);
+    float arc=4*weight*(1-weight);
+    Vec out,fold;
+    if(!SolveArm(upper,lower,span,right+up*.38f,out,fold)) return;
+    bend(pose,19,upper*(1-weight)+out*weight+(right*.06f+up*.08f+front*.10f)*arc);
+    bend(pose,21,lower*(1-weight)+fold*weight+(right*.08f-up*.20f+front*.09f)*arc);
+    auto q=XMQuaternionSlerp(XMQuaternionSlerp(hold,carry,weight),
+                             XMQuaternionSlerp(carry,stow,weight),weight);
+    auto turned=XMMatrixRotationQuaternion(q);
+    for(int i=0;i<3;++i) {
+        auto v=vec(turned.r[i]);
+        std::memcpy(HostPtr(wrist+16*i),&v,12);
+    }
+    Vec rest=read(pose+64*20+48)-up*.23f+front*.25f+right*.04f;
+    AimArm(pose,20,(rest-read(pose+64*24+48))*weight,pack.side*(.12f*weight));
+}
+
 static void SquadHands(uint32_t pose,const HandAction& hands) {
     using namespace pistolPose;
-    if(!hands.busy()) return;
+    if(auto weight=hands.swapWeight();weight>0) return SwapHands(pose,BackFrame(pose),weight);
+    float t=HandAction::age(hands.toss);
+    if(t>=.8f) return;
     auto [grip,side,up,front]=BackFrame(pose);
     auto ease=[](float x){x=std::clamp(x,0.f,1.f);return x*x*(3.f-2.f*x);};
     auto right=pose+64*23;
     auto left=read(pose+64*24+48);
-    float t=HandAction::age(hands.swap);
-    float angle;
-    if(t<.82f) {
-        float reach=ease(t/.36f)*(1.f-ease((t-.37f)/.45f));
-        float arc=4*reach*(1-reach);
-        Vec palm=read(right+48);
-        AimArm(pose,19,(grip-palm)*reach+(up*.31f-side*.22f)*arc,
-               (up*.46f-side*.38f)*reach);
-        AimArm(pose,20,(up*(-.23f)+side*.12f-front*.19f)*reach);
-        angle=2.38f*reach;
-    } else {
-        t=HandAction::age(hands.toss);
-        Vec shoulder=read(pose+64*20+48);
-        Vec cock=shoulder+up*.32f+side*.16f-front*.21f;
-        Vec release=shoulder+up*.30f+front*.49f+side*.08f;
-        Vec follow=shoulder-up*.23f+front*.44f-side*.12f;
-        auto mix=[](Vec a,Vec b,float k){return a+(b-a)*k;};
-        Vec hand=mix(left,cock,ease(t/.135f));
-        hand=mix(hand,release,ease((t-.135f)/.115f));
-        hand=mix(hand,follow,ease((t-.25f)/.19f));
-        hand=mix(hand,left,ease((t-.44f)/.36f));
-        AimArm(pose,20,hand-left,side*(.24f*ease(t/.12f)*(1-ease((t-.3f)/.24f))));
-        float lower=ease(t/.21f)*(1-ease((t-.46f)/.34f));
-        AimArm(pose,19,(up*(-.13f)-side*.09f)*lower);
-        angle=.41f*lower;
-    }
+    Vec shoulder=read(pose+64*20+48);
+    Vec cock=shoulder+up*.32f+side*.16f-front*.21f;
+    Vec release=shoulder+up*.30f+front*.49f+side*.08f;
+    Vec follow=shoulder-up*.23f+front*.44f-side*.12f;
+    auto mix=[](Vec a,Vec b,float k){return a+(b-a)*k;};
+    Vec hand=mix(left,cock,ease(t/.135f));
+    hand=mix(hand,release,ease((t-.135f)/.115f));
+    hand=mix(hand,follow,ease((t-.25f)/.19f));
+    hand=mix(hand,left,ease((t-.44f)/.36f));
+    AimArm(pose,20,hand-left,side*(.24f*ease(t/.12f)*(1-ease((t-.3f)/.24f))));
+    float lower=ease(t/.21f)*(1-ease((t-.46f)/.34f));
+    AimArm(pose,19,(up*(-.13f)-side*.09f)*lower);
+    float angle=.41f*lower;
     float c=std::cos(angle),s=std::sin(angle);
     for(int i=0;i<3;i++) {
         auto at=right+16*i;
@@ -3742,7 +3796,9 @@ X86_FUNC(sub_0017F670) {
     int extra=extraSeat(actor);
     if (!extra && (actor!=netActor || !PrimaryLive())) return;
     uint32_t gun=R32(actor+0x29c), state=R32(ac+0x54);
-    if (!gun || !state || G<uint16_t>(state+0x5e)!=25 || animations[ActorSeat(actor)].hands.busy()) return;
+    if (!gun || !state || G<uint16_t>(state+0x5e)!=25) return;
+    const auto& hands=animations[ActorSeat(actor)].hands;
+    if(HandAction::age(hands.toss)<.8f) return;
     const auto weapon=G<uint8_t>(gun);
     coop::Pose peer{};
     if (!(extra?coop::seatPose(extra,peer):coop::remotePose(peer,0))) return;
@@ -3757,7 +3813,8 @@ X86_FUNC(sub_0017F670) {
     }
     // The native upper-body reload ends well before the first-person clip.
     // Use this clock for both pistols and the Uzi so the grip returns on the upswing.
-    float grip=1.f;
+    float grip=std::max(0.f,1.f-3.f*hands.swapWeight());
+    if(grip<=0.f) return;
     uint32_t upperState=R32(ac+0x58);
     if (upperState && R32(ac+0x94) && ReadCString(ac+0x69,13)=="SH_AR_U_101") {
         float frame=G<float>(upperState+0x14);
@@ -3765,7 +3822,7 @@ X86_FUNC(sub_0017F670) {
             t=std::clamp(t,0.f,1.f);
             return t*t*(3.f-2.f*t);
         };
-        grip=1.f-ease(frame/9.f)+ease((frame-43.f)/30.f);
+        grip*=1.f-ease(frame/9.f)+ease((frame-43.f)/30.f);
         if (grip<=0.f) return;
     }
     auto pose=R32(state+0x50);
@@ -5870,13 +5927,11 @@ X86_FUNC(sub_001C6110) {
     CallGuest(call,0x1c5cd0,{R32(def),R32(def+4)});
     if(!R32(socket+12)) return;
     using namespace pistolPose;
-    auto [grip,side,up,front]=BackFrame(pose);
+    auto pack=BackFrame(pose);
     auto root=actor+0x70;
     auto world=[&](Vec v){return read(root)*v.x+read(root+16)*v.y+read(root+32)*v.z;};
-    // Follow the slope of the pack, then lay the gun diagonally across it.
-    Vec slope=up*.9972f+front*.0748f;
-    Vec forward=side*.53f-slope*.848f,top=slope*.53f+side*.848f;
-    Vec rows[]={world(top.cross(forward)),world(top),world(forward),world(grip)+read(root+48)};
+    Vec forward=pack.muzzle(),top=pack.top();
+    Vec rows[]={world(top.cross(forward)),world(top),world(forward),world(pack.grip)+read(root+48)};
     for(int i=0;i<4;++i) {
         std::memcpy(HostPtr(matrix+16*i),&rows[i],12);
         G<float>(matrix+16*i+12)=i==3?1.f:0.f;
