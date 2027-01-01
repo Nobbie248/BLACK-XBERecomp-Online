@@ -9,6 +9,7 @@ int main(int argc, char **argv) {
         int me=std::atoi(argv[2]),target=std::atoi(argv[3]);
         _putenv_s("BLACK_TEST_PAD","transfer");
         assert(begin(me==1,htonl(INADDR_LOOPBACK),92341,me==1?2:me));
+        if(me==1) toggleMovement(Lean);
         progress={12345,7,11};areaId=1;needHostMap=false;
         Pose pose{{float(me),2,3},{0,0,1},0};
         pose.equipped=session<<8;
@@ -27,6 +28,7 @@ int main(int argc, char **argv) {
         }
         auto expected=me==1?target:me==target?1:me;
         assert(slot==expected && progress.attempt==7);
+        assert(movementRules()==Lean);
         if(expected==1){
             assert(board.mask==15);
             for(int i=2;i<=4;i++)assert(links[i-2]->active(Clock::now()) &&
@@ -43,6 +45,9 @@ int main(int argc, char **argv) {
         assert(!silverWeapons());
         toggleSilverWeapons();
         assert(silverWeapons()==primary);
+        assert(!movementRules());
+        toggleMovement(Ads);toggleMovement(Sprint);
+        assert(movementRules()==(primary?unsigned(Ads|Sprint):0u));
         if(!std::strcmp(argv[3],"props")){
             auto& link=*links[0];
             link.testProxy=true; // EOS packet size, encoding and send rate
@@ -97,6 +102,7 @@ int main(int argc, char **argv) {
             }
             assert(link.live && worldProps.count==1029);
             assert(silverWeapons());
+            assert(movementRules()==(Ads|Sprint));
             assert(priorTrigger(old)==!primary);
             if(!primary) for(auto b:link.receivedBlasts.events) assert(!b.id);
             old.pos[0]+=2;
@@ -182,6 +188,7 @@ int main(int argc, char **argv) {
         }
         assert(launched);
         assert(silverWeapons());
+        assert(movementRules()==(Ads|Sprint));
         printf("PASS transition %s %s on Naszran Town\n",argv[2],argv[3]);
         leave();
         return 0;
@@ -598,6 +605,26 @@ int main(int argc, char **argv) {
             }
             silver=false;
             puts("PASS silver weapons independent of difficulty, player limit and retry flags");
+            for(unsigned mask=0;mask<=MovementMask;++mask) {
+                sessionMovement=mask;
+                auto hello=sessionFlags(RulePacket::Hello)|(8u<<8)|(99u<<16)|0x7fu;
+                auto play=sessionFlags()|(99u<<8)|9u|DockReady|DockSkip;
+                sessionMovement=0;
+                readSessionFlags(hello,RulePacket::Hello);
+                assert(movementRules()==mask && ((hello>>8)&15)==8);
+                sessionMovement=0;
+                readSessionFlags(play);
+                assert(movementRules()==mask && (play&15)==9);
+                for(auto rule:{Ads,Lean,Sprint}) {
+                    assert(!allowed(rule,false) && allowed(rule,true));
+                    slot=2;
+                    toggleMovement(rule);
+                    assert(allowed(rule,false)==bool(mask&rule) && allowed(rule,true)==bool(mask&rule));
+                    slot=0;
+                }
+            }
+            sessionMovement=0;
+            puts("PASS all eight host movement settings, lobby, campaign and solo preferences");
             for(unsigned d=0;d<=AgainstAllOdds;d++) assert(nativeSkill(d)==(d==4?3:d));
             assert(!againstAllOdds()); // disconnected, even with the last selection cached
             for(unsigned flags=0;flags<=255;flags++) {
@@ -2114,23 +2141,27 @@ int main(int argc, char **argv) {
             assert(getsockname(browser.sock,(sockaddr*)&addr,&len)==0);
             browser.sent=Clock::now();
             browser.next=browser.sent+std::chrono::seconds(5);
-            for(unsigned flags=0;flags<4;flags++){
+            for(unsigned flags=0;flags<32;flags++){
                 if(friendlyFire()!=bool(flags&1)) toggleFriendlyFire();
                 if(silverWeapons()!=bool(flags&2)) toggleSilverWeapons();
+                for(auto rule:{Ads,Lean,Sprint}) if(allowed(rule)!=bool((flags>>2)&rule)) toggleMovement(rule);
                 LanMessage query{LanList,browser.nonce};
                 query.build=coopbuild::id;query.probe=++browser.probe;
                 Packet packet{};
                 std::memcpy(&packet,&query,sizeof(query));
-                answerLan(links[0]->sock,addr,packet,Clock::now());
+                // Simulate normal browser polling without bursting through discovery throttling.
+                answerLan(links[0]->sock,addr,packet,Clock::now()+std::chrono::seconds(flags));
                 Sleep(10);
                 auto& games=pollLan(status);
                 assert(games.size()==1 && games.front().compatible);
                 assert(games.front().silver==bool(flags&2) && games.front().fire==(flags&1));
+                assert(games.front().movement==(flags>>2));
             }
             toggleFriendlyFire();toggleSilverWeapons();
+            for(auto rule:{Ads,Lean,Sprint}) toggleMovement(rule);
             closeLanList();
             discovery={};
-            puts("PASS LAN browser refreshes silver weapons independently of friendly fire");
+            puts("PASS LAN browser shows all 32 combinations of friendly fire, silver weapons, ADS, lean and sprint");
         }
         for(uint32_t build:{0u,coopbuild::id^1u}){
             assert(directLan("127.0.0.1"));

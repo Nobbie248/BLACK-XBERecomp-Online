@@ -341,6 +341,7 @@ struct ServerBrowser {
                               count>1?24+i*4:0u});
             d.rows.back().compatible=i%5!=0;
             d.rows.back().silver=i%2==0;
+            d.rows.back().movement=(i+2)&coop::MovementMask;
         }
         return d;
     }
@@ -401,7 +402,7 @@ struct ServerBrowser {
             G<float>(clip+flash::kClipScaleX)=G<float>(clip+flash::kClipScaleY)=size;
             Visible(clip,true);
         };
-        auto details=[&](const std::string& map,unsigned players,unsigned lives,unsigned fire,unsigned ping,unsigned difficulty,unsigned seats,bool silver,bool lan) {
+        auto details=[&](const std::string& map,unsigned players,unsigned lives,unsigned fire,unsigned ping,unsigned difficulty,unsigned seats,bool silver,unsigned movement,bool lan) {
             float y=linked*kPitch+8.f;
             place(5,y,difficulty==coop::AgainstAllOdds?.72f:.84f);place(7,y+18.f,.84f);place(18,y+36.f,.84f);
             auto line=map+"   "+std::to_string(players)+"/"+std::to_string(seats)+"   "+skills[difficulty];
@@ -411,6 +412,10 @@ struct ServerBrowser {
             auto rules=RespawnLabel(lives)+(silver?"     SW ON":"     SW OFF");
             game::CoopRow(ctx,7,0,rules.c_str());
             game::CoopRow(ctx,18,0,info.c_str());
+            place(12,y+54.f,.78f);
+            auto features=std::string("ADS ")+(movement&coop::Ads?"ON":"OFF")+
+                "   LEAN "+(movement&coop::Lean?"ON":"OFF")+"   SPRINT "+(movement&coop::Sprint?"ON":"OFF");
+            game::CoopRow(ctx,12,0,features.c_str());
         };
         bool ok=input==kInputConfirm,back=input==kInputBack;
         bool arrow=input==kInputLeft || input==kInputRight;
@@ -529,7 +534,7 @@ struct ServerBrowser {
             for(int i=0;i<visible;i++) show(i,(games[first+i].compatible?"":"! ")+games[first+i].name);
             auto& selected=games[first+row];
             if(input==kInputUp || input==kInputDown) error.clear();
-            details(missionNames[selected.map],selected.count,selected.respawns,selected.fire,selected.ping,selected.difficulty,selected.capacity,selected.silver,true);
+            details(missionNames[selected.map],selected.count,selected.respawns,selected.fire,selected.ping,selected.difficulty,selected.capacity,selected.silver,selected.movement,true);
             if(!selected.compatible){game::CoopRow(ctx,5,0,coopbuild::warning);game::CoopRow(ctx,7,0,"PLEASE UPDATE YOUR GAME");return true;}
             if(!error.empty()) game::CoopRow(ctx,5,0,error.c_str());
             if(ok) {
@@ -668,7 +673,7 @@ struct ServerBrowser {
             }
         }
         for(int i=0;i<visible;i++) show(i,(d.rows[first+i].compatible?"":"! ")+d.rows[first+i].name);
-        place(order[codeRow],visible?visible*kPitch+69.f:kPitch+8.f);
+        place(order[codeRow],visible?visible*kPitch+86.f:kPitch+8.f);
         show(codeRow,"JOIN BY CODE");
         selectedRow=row;
         if(!visible) {
@@ -682,13 +687,17 @@ struct ServerBrowser {
         }
         auto& selected=d.rows[first+row];
         selectedId=selected.id;
-        details(selected.map,selected.count,selected.respawns,selected.fire,selected.ping,selected.difficulty,selected.capacity,selected.silver,false);
+        details(selected.map,selected.count,selected.respawns,selected.fire,selected.ping,selected.difficulty,selected.capacity,selected.silver,selected.movement,false);
         if(!selected.compatible){game::CoopRow(ctx,5,0,coopbuild::warning);game::CoopRow(ctx,7,0,"PLEASE UPDATE YOUR GAME");return true;}
         if(ok && !preview) {online::joinRoom(selected.id,false);go(ctx,Pending);}
         return true;
     }
 };
 static ServerBrowser servers;
+static constexpr struct { coop::MovementRule bit; const char* label; } squadRules[]={
+    {coop::Ads,"ADS"}, {coop::Lean,"LEAN"}, {coop::Sprint,"SPRINT"}
+};
+
 static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint32_t root,uint32_t lead,uint32_t extra,uint32_t quit) {
     auto focus=Member(ctx,Member(ctx,root,"MyMenu"),"mFocusButton");
     auto input=InputTaken(ui)?R32(ui+kMenuInput):0;
@@ -764,18 +773,19 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
 
         if(coop::enabled()) {
             bool host=coop::seat()==1;
+            constexpr int rows[]={0,1,2,4,8,9,10,11,6,3};
             if(servers.linked!=-2) {
                 servers.layout(ctx,5);
-                flash::Link(ctx,lobbyRows[4],lobbyRows[8]);
-                flash::Link(ctx,lobbyRows[8],lobbyRows[6]);
-                flash::Link(ctx,lobbyRows[6],lobbyRows[3]);
+                for(size_t i=0;i<std::size(rows);++i)
+                    flash::Link(ctx,lobbyRows[rows[i]],lobbyRows[rows[(i+1)%std::size(rows)]]);
                 servers.linked=-2;
             }
-            Follow(lobbyRows[8],lobbyRows[4]);
-            Visible(lobbyRows[8],true);
-            Follow(lobbyRows[6],lobbyRows[8]);
-            Follow(lobbyRows[3],lobbyRows[6]);
-            Visible(lobbyRows[6],true);
+            for(size_t i=1;i<std::size(rows);++i) {
+                auto row=lobbyRows[rows[i]];
+                Follow(row,lobbyRows[0]);
+                G<float>(row+flash::kClipY)=G<float>(lobbyRows[0]+flash::kClipY)+float(i)*21.f;
+                Visible(row,true);
+            }
             if(setup.naming) {
                 if(focus!=lobbyRows[6]) flash::Focus(ctx,lobbyRows[6]);
                 setup.nameField(ctx,ui,input,6,"PLAYER  ");
@@ -803,6 +813,12 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
             if(focus==lobbyRows[8] && (input==kInputConfirm || input==kInputLeft || input==kInputRight)) {
                 W32(ui+kMenuInput,0);
                 if(host) coop::toggleSilverWeapons();
+                input=0;
+            }
+            for(size_t i=0;i<std::size(squadRules);++i) {
+                if(focus!=lobbyRows[9+i] || (input!=kInputConfirm && input!=kInputLeft && input!=kInputRight)) continue;
+                W32(ui+kMenuInput,0);
+                if(host) coop::toggleMovement(squadRules[i].bit);
                 input=0;
             }
         } else {
@@ -858,7 +874,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         if(state==S::Rejoin) labels[0]="REJOIN MISSION";
         if(state==S::ResumeBriefing) labels[0]="RETURN TO BRIEFING";
         auto choice=coop::missionChoice();
-        if(host && online::active()) online::updateLobby(choice,coop::respawnLimit(),coop::friendlyFire(),coop::silverWeapons());
+        if(host && online::active()) online::updateLobby(choice,coop::respawnLimit(),coop::friendlyFire(),coop::silverWeapons(),coop::movementRules());
         missionLabel=std::string(host?"< ":"HOST  ")+std::to_string(choice+1)+" "+missionNames[choice]+(host?" >":"");
         labels[1]=missionLabel.c_str();
         lifeLabel=RespawnLabel(!host && !lobby.connected?100:coop::respawnLimit());
@@ -868,6 +884,12 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         const char* silver=!host && !lobby.connected?"SILVER WEAPONS  --":
             coop::silverWeapons()?"SILVER WEAPONS  ON":"SILVER WEAPONS  OFF";
         game::CoopRow(ctx,8,0,host?("< "+std::string(silver)+" >").c_str():silver);
+        for(size_t i=0;i<std::size(squadRules);++i) {
+            auto [rule,name]=squadRules[i];
+            auto value=!host && !lobby.connected?"--":coop::allowed(rule)?"ON":"OFF";
+            auto label=std::string(host?"< ":"")+name+"  "+value+(host?" >":"");
+            game::CoopRow(ctx,9+i,0,label.c_str());
+        }
     }
     std::string network=online::status(),connection=online::connection();
     if(connected) {
@@ -885,11 +907,15 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         }
         if(!network.empty()) network+="   ";
         network+=std::to_string(lobby.count)+"/"+std::to_string(coop::playerLimit())+" PLAYERS";
-        Follow(lobbyRows[5],lobbyRows[3]);
+        for(int id:{5,7}) {
+            auto row=lobbyRows[id];
+            Follow(row,lobbyRows[3]);
+            G<float>(row+flash::kClipY)+=id==5?-2.f:16.f;
+            G<float>(row+flash::kClipScaleX)=G<float>(row+flash::kClipScaleY)=.84f;
+        }
         Visible(lobbyRows[5],true);
         game::CoopRow(ctx,5,0,network.c_str());
         if(host || lobby.connected) {
-            Follow(lobbyRows[7],lobbyRows[5]);
             Visible(lobbyRows[7],true);
             game::CoopRow(ctx,7,0,(std::string(coop::againstAllOdds()?"":"DIFFICULTY  ")+skills[coop::difficulty()]).c_str());
         }

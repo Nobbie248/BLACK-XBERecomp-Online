@@ -21,7 +21,7 @@ std::string status(),connection();
 
 #include <vector>
 namespace online {
-struct Listing {std::string id,name,map; unsigned count,respawns,fire,ping,difficulty=1,capacity=4; bool compatible=true,silver=false;};
+struct Listing {std::string id,name,map; unsigned count,respawns,fire,ping,difficulty=1,capacity=4; bool compatible=true,silver=false; unsigned movement=0;};
 struct Directory {
     std::vector<Listing> rows;
     std::string message,code;
@@ -33,6 +33,6 @@ void browse();
 void publish(std::string name,bool hidden,unsigned map,unsigned skill,unsigned seats);
 void joinRoom(std::string id,bool byCode);
 void cancelRoom();
-void updateLobby(unsigned map,unsigned respawns,bool fire,bool silver);
+void updateLobby(unsigned map,unsigned respawns,bool fire,bool silver,unsigned movement);
 void updatePing(unsigned ping);
 }

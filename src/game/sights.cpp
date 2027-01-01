@@ -4,6 +4,7 @@
 #include <iterator>
 
 #include "common/options.h"
+#include "game/coop.h"
 #include "game/gun.h"
 #include "game/layout.h"
 #include "xdk/hle.h"
@@ -142,7 +143,7 @@ static bool Aiming(uint32_t player) {
 
 static void UpdateRaise(uint32_t player, float dt) {
     uint32_t id = G<uint8_t>(R32(player + kPlayerWeapon));
-    bool on = game::Opt().aim_down_sights && id < std::size(kSights);
+    bool on = coop::allowed(coop::Ads, game::Opt().aim_down_sights) && id < std::size(kSights);
     g_sights = on ? kSights[id] : Sights{};
     float step = Aiming(player) ? dt / kRaiseTime : -dt / kRaiseTime;
     g_time = g_sights.handling ? std::clamp(g_time + step, 0.0f, 1.0f) : 0.0f;

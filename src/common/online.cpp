@@ -139,7 +139,7 @@ struct DesktopRoom {
     struct Record {
         ULONGLONG time;
         char id[12],name[13];
-        unsigned count,limit,map,lives,rules,ping,skill,build; // bit 0 friendly fire, bit 1 silver weapons
+        unsigned count,limit,map,lives,rules,ping,skill,build; // friendly fire, silver weapons and three movement bits
     };
     static constexpr unsigned slots=8;
     static std::string key(unsigned i){return "Local\\BLCKONLINE-Listing-v2-"+std::to_string(i);}
@@ -181,11 +181,11 @@ struct DesktopRoom {
             CloseHandle(h);
             if(!r.time || GetTickCount64()-r.time>8000 || r.id[11] || r.name[12] ||
                r.limit<2 || r.limit>4 || !r.count || r.count>r.limit || r.map>=8 ||
-               r.lives>99 || r.rules>3 || r.skill>coop::AgainstAllOdds || r.ping>9999)continue;
+               r.lives>99 || (r.rules>>2)>coop::MovementMask || r.skill>coop::AgainstAllOdds || r.ping>9999)continue;
             std::string id=r.id;
             if(id.size()!=11 || !id.starts_with("BLCK1") ||
                id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=std::string::npos)continue;
-            rows.push_back({id,clean(r.name),maps[r.map],r.count,r.lives,r.rules&1u,r.ping,r.skill,r.limit,r.build==coopbuild::id,bool(r.rules&2u)});
+            rows.push_back({id,clean(r.name),maps[r.map],r.count,r.lives,r.rules&1u,r.ping,r.skill,r.limit,r.build==coopbuild::id,bool(r.rules&2u),r.rules>>2});
         }
     }
 };
@@ -210,6 +210,7 @@ struct Service {
     Task task;
     unsigned generation=0,epoch=0,seat=0,level=0,lives=0,latency=0;
     bool fire=false,silver=false;
+    unsigned movement=0;
     Directory view;
     Channel channels[3];
     LocalPeer local[3];
@@ -286,7 +287,7 @@ struct Service {
     void submit(Task next,unsigned map=0,unsigned count=0){
         nearby.clear();scan={};
         banned.clear();removed=false;nextKick={};
-        promote={};promotionError=false;changedSeat=0;++generation;task=next;level=map;lives=count;fire=silver=false;latency=0;seat=0;
+        promote={};promotionError=false;changedSeat=0;++generation;task=next;level=map;lives=count;fire=silver=false;movement=0;latency=0;seat=0;
         for(auto& c:channels)c={};
         view={};view.busy=task.kind!=Task::Idle;
         view.message=task.kind==Task::Browse?"SEARCHING":task.kind==Task::Host?"CREATING GAME":"JOINING";
@@ -395,7 +396,7 @@ struct Details {
     }
     Listing row(){
         return {info->LobbyId,clean(get("title")),maps[number("mission",7)],info->MaxMembers-info->AvailableSlots+number("localPlayers",3),
-                number("lives",99),number("fire",1),number("ping",9999),number("skill",coop::AgainstAllOdds),info->MaxMembers,get("build")==BLACK_COOP_BUILD,number("silver",1)!=0};
+                number("lives",99),number("fire",1),number("ping",9999),number("skill",coop::AgainstAllOdds),info->MaxMembers,get("build")==BLACK_COOP_BUILD,number("silver",1)!=0,number("movement",coop::MovementMask)};
     }
 };
 void Service::enter(Task job){
@@ -511,6 +512,7 @@ void Service::refresh(){
                  d.info->MaxMembers,room};
         task=session;
         level=d.number("mission",7);lives=d.number("lives",99);fire=d.number("fire",1)!=0;silver=d.number("silver",1)!=0;
+        movement=d.number("movement",coop::MovementMask);
         // Reserve our former seat for the outgoing owner if still present.
         if(assignedSeat>=2 && assignedSeat<=4)seatUsers[assignedSeat-2]=user(pendingOwner);
         takingOver=true;
@@ -576,13 +578,14 @@ void Service::refresh(){
                 priv?EOS_ELobbyAttributeVisibility::EOS_LAT_PRIVATE:EOS_ELobbyAttributeVisibility::EOS_LAT_PUBLIC};
             check(EOS_LobbyModification_AddAttribute(mod.h,&add));
         };
-        unsigned m,r,p;bool ff,sw;
-        {std::lock_guard lock(mutex);m=level;r=lives;p=latency;ff=fire;sw=silver;}
+        unsigned m,r,p,rules;bool ff,sw;
+        {std::lock_guard lock(mutex);m=level;r=lives;p=latency;ff=fire;sw=silver;rules=movement;}
         put("build",BLACK_COOP_BUILD);
         put("localPlayers",std::to_string(localCount));
         put("title",session.arg);put("room",std::to_string(next.room));put("skill",std::to_string(session.skill));
         put("mission",std::to_string(m));put("lives",std::to_string(r));put("ping",std::to_string(p));put("fire",ff?"1":"0");
         put("silver",sw?"1":"0");
+        put("movement",std::to_string(rules));
         for(unsigned i=0;i<3;i++)put(("seat"+std::to_string(i+2)).c_str(),routes[i]?user(routes[i]):"-",true);
         if(mod.h){
             EOS_Lobby_UpdateLobbyOptions opts{EOS_LOBBY_UPDATELOBBY_API_LATEST,mod.h};
@@ -644,7 +647,8 @@ void Service::refresh(){
         seat=changedSeat=next.seat;
     }
     if(session.kind==Task::Join){
-        fire=d.number("fire",1)!=0;silver=d.number("silver",1)!=0;task.arg=clean(d.get("title")); task.hidden=d.info->PermissionLevel!=EOS_ELobbyPermissionLevel::EOS_LPL_PUBLICADVERTISED;
+        fire=d.number("fire",1)!=0;silver=d.number("silver",1)!=0;
+        movement=d.number("movement",coop::MovementMask);task.arg=clean(d.get("title")); task.hidden=d.info->PermissionLevel!=EOS_ELobbyPermissionLevel::EOS_LPL_PUBLICADVERTISED;
     }
     for(unsigned i=0;i<3;i++)if(routes[i]!=peers[i]){
         channels[i]={};channels[i].peer=routes[i];
@@ -677,7 +681,7 @@ void Service::pump(){
             record.limit=session.seats;record.count=1;
             for(auto& channel:channels)if(channel.peer || channel.local)++record.count;
             record.map=level;record.skill=session.skill;record.lives=lives;
-            record.build=coopbuild::id;record.rules=unsigned(fire)|(unsigned(silver)<<1);record.ping=std::min(latency,9999u);
+            record.build=coopbuild::id;record.rules=unsigned(fire)|(unsigned(silver)<<1)|(movement<<2);record.ping=std::min(latency,9999u);
             desktop.publish(record);
             advertise=Clock::now()+250ms;
         }
@@ -910,9 +914,9 @@ unsigned takeOwnerChange(){
     service.changedSeat=0;
     return result;
 }
-void updateLobby(unsigned m,unsigned lives,bool fire,bool silver){
+void updateLobby(unsigned m,unsigned lives,bool fire,bool silver,unsigned movement){
     std::lock_guard lock(service.mutex);
-    service.level=m;service.lives=lives;service.fire=fire;service.silver=silver;
+    service.level=m;service.lives=lives;service.fire=fire;service.silver=silver;service.movement=movement;
 }
 void updatePing(unsigned ping){std::lock_guard lock(service.mutex);service.latency=ping;}
 std::string status(){
@@ -956,7 +960,7 @@ void browse(){}
 void publish(std::string,bool,unsigned,unsigned,unsigned){}
 void joinRoom(std::string,bool){}
 void cancelRoom(){}
-void updateLobby(unsigned,unsigned,bool,bool){}
+void updateLobby(unsigned,unsigned,bool,bool,unsigned){}
 std::string status(){return {};}
 std::string connection(){return {};}
 }

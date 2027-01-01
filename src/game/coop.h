@@ -13,6 +13,7 @@ struct LanGame {
     std::chrono::steady_clock::time_point seen;
     unsigned difficulty=1,capacity=4;
     bool compatible=true,silver=false;
+    unsigned movement=0;
 };
 const std::vector<LanGame>& pollLan(std::string& status);
 bool directLan(const std::string& address);
@@ -34,6 +35,11 @@ bool friendlyFire();
 void toggleFriendlyFire();
 bool silverWeapons();
 void toggleSilverWeapons();
+enum MovementRule : unsigned { Ads=1, Lean=2, Sprint=4 };
+constexpr unsigned MovementMask=Ads|Lean|Sprint;
+unsigned movementRules();
+bool allowed(MovementRule rule,bool solo=false);
+void toggleMovement(MovementRule rule);
 void changeRespawns(int delta);
 bool canRespawn();
 // Enemy records carry feet positions even when the actor is streamed out.

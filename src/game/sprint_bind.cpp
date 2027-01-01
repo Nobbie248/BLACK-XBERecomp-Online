@@ -7,6 +7,7 @@
 #include "common/options.h"
 #include "common/translations.h"
 #include "game/flash.h"
+#include "game/coop.h"
 #include "game/gun.h"
 #include "game/layout.h"
 #include "xdk/hle.h"
@@ -37,7 +38,7 @@ uint32_t ButtonOf(uint32_t action) { return R32(R32(kActionMap) + action * 4); }
 
 // a list the page is about to look through, with sprint at its end
 void AddSprint(uint32_t& choices, uint32_t& count) {
-    if (!game::Opt().sprint || (choices != kChoices && choices != kFaceChoices)) return;
+    if (!coop::allowed(coop::Sprint, game::Opt().sprint) || (choices != kChoices && choices != kFaceChoices)) return;
     static std::map<uint32_t, uint32_t> longer;
     uint32_t& list = longer[choices];
     if (!list) {
@@ -64,7 +65,7 @@ bool sprint::Held(uint32_t inputs) {
 // one it finds. An action that sprint pushed off its button is still on it in the map, so skip that one
 void LoadSprintBind(X86Context& ctx, uint8_t*) {
     if (ctx.edi == kSprintAction) AddSprint(ctx.esi, ctx.edx);
-    if (game::Opt().sprint && ctx.edi > kSprintAction && ButtonOf(ctx.edi) == ButtonOf(kSprintAction)) ctx.edx = 0;
+    if (coop::allowed(coop::Sprint, game::Opt().sprint) && ctx.edi > kSprintAction && ButtonOf(ctx.edi) == ButtonOf(kSprintAction)) ctx.edx = 0;
 }
 
 // a button's action is changed: esi its choices, ecx how many
@@ -72,7 +73,7 @@ void ChangeSprintBind(X86Context& ctx, uint8_t*) { AddSprint(ctx.esi, ctx.ecx); 
 
 // a custom layout is kept: each button writes itself to its action, so sprint has none until one does
 void KeepSprintBind(X86Context&, uint8_t*) {
-    if (!game::Opt().sprint || R32(kLayoutChosen) != kCustomLayout) return;
+    if (!coop::allowed(coop::Sprint, game::Opt().sprint) || R32(kLayoutChosen) != kCustomLayout) return;
     W32(R32(kActionMap) + kSprintAction * 4, kNoButton);
 }
 

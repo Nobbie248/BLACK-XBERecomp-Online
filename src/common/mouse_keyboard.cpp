@@ -305,7 +305,7 @@ struct Held {
 
 // with leaning on its keys do nothing else in play
 bool LeanKey(const Binds& binds, int vk) {
-    if (!game::Opt().lean) return false;
+    if (!coop::allowed(coop::Lean, game::Opt().lean)) return false;
     return std::any_of(std::begin(kLeanActions), std::end(kLeanActions), [&](size_t action) {
         return std::find(binds[action].begin(), binds[action].end(), vk) != binds[action].end();
     });
@@ -319,7 +319,7 @@ Held PressActions(const Binds& binds, bool play, Pad& p, coop::PackLayout layout
     for (size_t i = 0; i < kCount; i++) {
         int b = layout.keyboardButton(kActions[i].button);
         bool lean = b == kLeanLeft || b == kLeanRight;
-        if (lean && (!play || !game::Opt().lean)) continue;
+        if (lean && (!play || !coop::allowed(coop::Lean, game::Opt().lean))) continue;
         // in a menu the wheel scrolls, it presses its binds in play only
         auto pressed = [&](int vk) {
             return GameDown(vk) && (play ? lean || !LeanKey(binds, vk) : !Wheel(vk));

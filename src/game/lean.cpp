@@ -4,6 +4,7 @@
 
 #include "common/mouse_keyboard.h"
 #include "common/options.h"
+#include "game/coop.h"
 #include "game/gun.h"
 #include "game/layout.h"
 #include "xdk/hle.h"
@@ -43,7 +44,7 @@ float lean::Amount() { return Share(g_lean) / Share(kMost); }
 bool lean::Leaning() { return g_lean != 0; }
 
 // The player's input, not run in scripted scenes
-void LeanInput(X86Context&, uint8_t*) { g_asked = game::Opt().lean ? input::Lean() : 0; }
+void LeanInput(X86Context&, uint8_t*) { g_asked = coop::allowed(coop::Lean, game::Opt().lean) ? input::Lean() : 0; }
 
 // the way the eye goes at a share, left the view's own
 static void Path(const float* left, float share, float* way) {

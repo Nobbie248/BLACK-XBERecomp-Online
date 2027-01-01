@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "common/options.h"
+#include "game/coop.h"
 #include "game/gun.h"
 #include "game/layout.h"
 #include "xdk/hle.h"
@@ -185,7 +186,7 @@ void SprintInput(X86Context& ctx, uint8_t*) {
     uint32_t weapon = R32(R32(c + kControllerPlayer) + kPlayerWeapon);
     bool busy = G<uint8_t>(c + kControllerCrouch) || G<uint8_t>(c + kControllerFire) ||
                 G<uint8_t>(c + kControllerAim) || !weapon || Busy(weapon) || lean::Leaning();
-    bool able = game::Opt().sprint && !busy && G<float>(ctx.ebp + 8) >= kForward;
+    bool able = coop::allowed(coop::Sprint, game::Opt().sprint) && !busy && G<float>(ctx.ebp + 8) >= kForward;
     bool held = sprint::Held(R32(R32(c + kControllerPad) + kPadInputs));
     if (!held) g_released = true;
     if (g_sprinting) {

@@ -355,7 +355,10 @@ bool DisplayRow(int id) { return id == kMonitor || id == kDisplayMode || id == k
 bool HdrMissing(int id) { return id == kHdrOutput && !game::g_hdr_display; }
 
 // shown dimmed and left as it is
-bool Greyed(int id) { return HdrMissing(id) || (id == kDumpFormat && !Get().dump_textures); }
+bool SquadSetting(int id) {
+    return (id == kSprint || id == kLean || id == kAimDownSights) && coop::seat();
+}
+bool Greyed(int id) { return SquadSetting(id) || HdrMissing(id) || (id == kDumpFormat && !Get().dump_textures); }
 
 std::string g_display_monitor;  // the held monitor, beside the held display settings
 
@@ -676,6 +679,8 @@ void StepInputRow(int id, int step, char (&text)[64]) {
 
 // steps the value first when step is not zero
 std::string RowText(int id, int step, Settings& s = Get()) {
+    if (SquadSetting(id))
+        return OnOff(coop::allowed(id == kSprint ? coop::Sprint : id == kLean ? coop::Lean : coop::Ads));
     if (HdrMissing(id)) return "NOT SUPPORTED";
     char text[64] = "";
     if (bool* on = ToggleFlag(s, id)) {

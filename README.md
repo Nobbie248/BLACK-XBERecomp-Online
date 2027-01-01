@@ -7,8 +7,8 @@
 ## Co-op features
 
 - **2–4 players online** — All eight campaign missions available from the start.
-- **Server browser** — Scroll through online and LAN games by name. Check the mission, difficulty, player count, respawn limit, silver weapons (SW), friendly fire (FF) and ping before joining.
-- **Host settings** — Choose the mission, difficulty, player limit, friendly fire and respawn limit. Enable **Silver Weapons** to give the squad unlimited reserve ammo. You still need to reload.
+- **Server browser** — Scroll through online and LAN games by name. Check the mission, difficulty, player count, respawn limit, silver weapons (SW), friendly fire (FF), ping and whether ADS, lean and sprint are enabled before joining.
+- **Host settings** — Choose the mission, difficulty, player limit, friendly fire and respawn limit. Toggle aim down sights (ADS), lean and sprint independently for the whole squad. Enable **Silver Weapons** to give the squad unlimited reserve ammo. You still need to reload.
 - **Join in progress** — Start solo and let friends join mid-mission. New arrivals can spectate the squad and spawn on a safe teammate without spending a respawn.
 - **Host migration** — Lose connection? No problem. The game automatically tries to reconnect. If the host drops out, a teammate can take over and keep the mission going.
 - **Shared campaign** — Complete objectives, collect intel and finish missions together. Any player can skip a cutscene.

@@ -296,20 +296,30 @@ static constexpr unsigned SilverWeaponsBit=1u<<23;
 static std::atomic<bool> silver{};
 bool silverWeapons(){return silver.load();}
 void toggleSilverWeapons(){if(seat()==1) silver=!silver.load();}
-static unsigned sessionFlags() {
+static std::atomic<unsigned> sessionMovement{};
+unsigned movementRules(){return sessionMovement.load();}
+bool allowed(MovementRule rule,bool solo){return seat() ? (movementRules()&rule)!=0 : solo;}
+void toggleMovement(MovementRule rule){if(seat()==1) sessionMovement.fetch_xor(rule);}
+
+// Hellos use bits 8..11 for the selected mission and 16..22 for lives.
+// Campaign packets use 0..3 for retry state and 8..14 for lives.
+enum class RulePacket { Campaign, Hello };
+static constexpr unsigned movementShift(RulePacket kind){return kind==RulePacket::Hello?12:4;}
+static unsigned sessionFlags(RulePacket kind=RulePacket::Campaign) {
     // Bit 30 is unused in lobby hellos and campaign packets. Keep the
     // native two-bit skill separate from the adjacent player limit.
     auto skill=difficulty();
     return (1u<<28) | (skill==AgainstAllOdds?1u<<30:0u) |
            (nativeSkill(skill)<<24) | ((playerLimit()-2)<<26) |
-           (silverWeapons()?SilverWeaponsBit:0u);
+           (movementRules()<<movementShift(kind)) | (silverWeapons()?SilverWeaponsBit:0u);
 }
-static void readSessionFlags(unsigned bits) {
+static void readSessionFlags(unsigned bits,RulePacket kind=RulePacket::Campaign) {
     unsigned seats=2+((bits>>26)&3);
     if((bits&(1u<<28)) && seats<=4) {
         sessionSkill=(bits&(1u<<30))?AgainstAllOdds:((bits>>24)&3);
         sessionSeats=seats;
         silver=(bits&SilverWeaponsBit)!=0;
+        sessionMovement=(bits>>movementShift(kind))&MovementMask;
     }
 }
 static std::atomic<bool> nativePause{};
@@ -631,7 +641,7 @@ static void acceptBackup(const Packet& wire,int n,unsigned host,Clock::time_poin
 // List and reserve on the existing P2 game socket. Listing never claims a seat.
 static constexpr uint32_t LanList=0x314c414e, LanReserve=0x324c414e, LanReply=0x334c414e;
 struct LanMessage {
-    // Keep the 60-byte packet. Rules bit 0 is friendly fire, bit 1 is silver weapons.
+    // Keep the 60-byte packet. Rules: friendly fire, silver weapons, ADS, lean, sprint.
     uint32_t kind,nonce,room,seat,count,map,respawns,rules,probe,difficulty,capacity;
     // The original 16-byte field only displayed 12 name bytes.
     char name[12];
@@ -1218,7 +1228,7 @@ struct Link {
             if(!hosting){hello.stamps[3]=clientKey(room);hello.stamps[2]=session;}
             hello.members = (1u<<29) | (members&15) | localReady | (hosting ? ((choice.load()+1)<<8) : ((localReady&64)?((choice.load()+1)<<8):0));
             // The title hello reserves bits 16-22 for the host's respawn limit.
-            if(hosting) hello.members|=(respawnLimit()<<16)|sessionFlags();
+            if(hosting) hello.members|=(respawnLimit()<<16)|sessionFlags(RulePacket::Hello);
             if(hosting && friendlyFire()) hello.members|=FriendlyFireBit;
             transmit(&hello,sizeof(hello));
             if(lost) ++probes;
@@ -1604,13 +1614,13 @@ struct Link {
                     members = in.members & 15;
                 if(!hosting) {
                     teamDamage=(in.members&FriendlyFireBit)!=0;
-                    readSessionFlags(in.members);
+                    readSessionFlags(in.members,RulePacket::Hello);
                     unsigned lives=(in.members>>16)&127;
                     if(lives<=99) limit=lives;
                 }
                 peerReady=in.members&0x70;
                 compactPeer=(in.members&(1u<<29))!=0;
-                unsigned selected=(in.members>>8)&255;
+                unsigned selected=(in.members>>8)&15;
                 peerPage=selected>=1 && selected<=8?selected:0;
                 // Sending the acknowledgement also pumps incoming hellos. A
                 // delayed pre-launch selection must not change the accepted page.
@@ -1857,7 +1867,7 @@ void beginResults(unsigned mission,bool passed){
     else nextState=ReturnLobby;
     choice=map;
 #ifdef BLACK_ONLINE
-    if(online::active()) online::updateLobby(map,respawnLimit(),friendlyFire(),silverWeapons());
+    if(online::active()) online::updateLobby(map,respawnLimit(),friendlyFire(),silverWeapons(),movementRules());
 #endif
 }
 static void answerLan(SOCKET sock,const sockaddr_in& from,const Packet& in,Clock::time_point now) {
@@ -1868,7 +1878,7 @@ static void answerLan(SOCKET sock,const sockaddr_in& from,const Packet& in,Clock
     bool reserve=q.kind==LanReserve && q.build==coopbuild::id;
     if(reserve && q.room!=links[0]->room) return;
     LanMessage reply{LanReply,q.nonce,links[0]->room,0,1,choice.load(),respawnLimit(),
-                     unsigned(friendlyFire())|(unsigned(silverWeapons())<<1),q.probe,difficulty(),playerLimit()};
+                     unsigned(friendlyFire())|(unsigned(silverWeapons())<<1)|(movementRules()<<2),q.probe,difficulty(),playerLimit()};
     reply.build=coopbuild::id;
     auto label=myName.empty()?std::string("BLACK"):myName;
     std::memcpy(reply.name,label.data(),std::min(sizeof(reply.name),label.size()));
@@ -1955,7 +1965,7 @@ const std::vector<LanGame>& pollLan(std::string& status) {
         LanMessage r{};sockaddr_in from{};int size=sizeof(from);
         int n=recvfrom(b.sock,reinterpret_cast<char*>(&r),sizeof(r),0,reinterpret_cast<sockaddr*>(&from),&size);
         if(n==SOCKET_ERROR) break;
-        if(n!=sizeof(r) || r.probe!=b.probe || r.rules>3 || r.kind!=LanReply || r.nonce!=b.nonce || !r.room || r.count<1 ||
+        if(n!=sizeof(r) || r.probe!=b.probe || (r.rules>>2)>MovementMask || r.kind!=LanReply || r.nonce!=b.nonce || !r.room || r.count<1 ||
            r.capacity<2 || r.capacity>4 || r.difficulty>AgainstAllOdds || r.count>r.capacity || r.respawns>99 || r.map>=8 || from.sin_port!=htons(basePort())) continue;
         auto address=from.sin_addr.s_addr;
         if(b.target) {
@@ -1979,7 +1989,7 @@ const std::vector<LanGame>& pollLan(std::string& status) {
         auto it=std::find_if(b.games.begin(),b.games.end(),[&](auto& g){return g.address==address;});
         auto ping=std::chrono::duration_cast<std::chrono::milliseconds>(now-b.sent).count();
         LanGame game{cleanName(r.name),address,r.room,r.count,r.map,r.respawns,r.rules&1u,
-                     unsigned(std::clamp<long long>(ping,1,9999)),now,r.difficulty,r.capacity,r.build==coopbuild::id,bool(r.rules&2u)};
+                     unsigned(std::clamp<long long>(ping,1,9999)),now,r.difficulty,r.capacity,r.build==coopbuild::id,bool(r.rules&2u),r.rules>>2};
         if(game.name.empty()) game.name="BLACK";
         if(it!=b.games.end()) *it=game;
         else if(b.games.size()<99) b.games.push_back(game);
@@ -2311,7 +2321,7 @@ bool begin(bool host, uint32_t address, uint32_t room, int guest, Route route,un
     for(auto& f:followers) f={};
     setPackLayout(1);
     sessionSkill=skill;sessionSeats=seats;
-    teamDamage=false;silver=false;used=0;limit=0;nativePause=false;
+    teamDamage=false;silver=false;sessionMovement=0;used=0;limit=0;nativePause=false;
     progress={}; skipUntil={}; skipKey=0;
     primary = 0;
     outgoing = {};
