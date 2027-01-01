@@ -3,12 +3,12 @@
 #include <cstdint>
 #include <string>
 
-// the F10 settings panel, drawn by DrawUi (GameInfo::ui)
+// the F10 settings panel: the SDK's with Black's pages, drawn by DrawUi (GameInfo::ui)
 namespace app {
 
+void InitMenu();  // before the window
 bool MenuOpen();
 bool Capturing();  // a key binding waits for a key
-void ToggleMenu();
 enum class LinkNotice { None, Lost, Retry, Hidden, Restored };
 struct LinkHud {
     LinkNotice mode{};
@@ -36,6 +36,8 @@ std::string Value(const Row& row, int step = 0);  // what the row shows, stepped
 void Defaults(int page);
 // false for a row shown greyed that takes no change: HDR output without an HDR display
 bool Enabled(const Row& row);
+// how full the row's slider is, 0 to 1; negative for a row without one
+float Slider(const Row& row);
 
 }  // namespace rows
 

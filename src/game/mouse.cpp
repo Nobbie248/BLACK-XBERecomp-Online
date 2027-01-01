@@ -1,7 +1,7 @@
 // The mouse on the game side.
 // Play: raw counts turn the view in the player's look update.
 // Menus: Flash pages whose script keeps the focused button, each button's neighbours and takes one input a tick.
-// The cursor steps the focus to the button under it, a click confirms, the wheel steps up and down. In a row of
+// The button under the cursor takes the focus at once, a click confirms, the wheel steps up and down. In a row of
 // options a click picks the value or arrow under it, the left button held on a slider drags it.
 #include <algorithm>
 #include <cmath>
@@ -11,7 +11,6 @@
 #include "common/menu.h"
 #include "common/mouse_keyboard.h"
 #include "common/options.h"
-#include "core/log.h"
 #include "game/flash.h"
 #include "game/coop.h"
 #include "game/layout.h"
@@ -102,7 +101,9 @@ void StickLook(X86Context& ctx, uint8_t*) {
     const game::Options& o = game::Opt();
     bool zoomed = Zoomed(ctx);
     ctx.xmm[3].f[0] *= zoomed ? o.controller_aim_horizontal_sensitivity : o.controller_sensitivity;
-    ctx.xmm[0].f[0] *= zoomed ? o.controller_aim_vertical_sensitivity : o.controller_vertical_sensitivity;
+    float vertical = zoomed ? o.controller_aim_vertical_sensitivity : o.controller_vertical_sensitivity;
+    // the game turns the view 25 degrees a second up and down and 80 across: both at the faster one
+    ctx.xmm[0].f[0] *= vertical * G<float>(ctx.esi + kControllerYawSpeed) / G<float>(ctx.esi + kControllerPitchSpeed);
 }
 
 // the game drops the aim of a weapon whose zoom is 1 each frame (0x1BB143)
@@ -283,7 +284,6 @@ uint32_t Slide(X86Context& ctx, uint32_t row, float x, float y) {
 }
 
 Aim g_aim;
-uint32_t g_logged_page = 0;  // the menu the last log line was for
 
 // the step from the aimed value's row's active value to the aimed value, none when it is not in reach
 uint32_t ValueStep(X86Context& ctx) {
@@ -294,14 +294,52 @@ uint32_t ValueStep(X86Context& ctx) {
     return value != values + n ? value->step : kNoInput;
 }
 
-// the input toward the aim: a step of the focus to its button, then its value or input; an aim given or lost ends
+constexpr char kFocusedClip[] = "_level4.MyMenu.mFocusButton.movieClip";
+
+void GoToFrame(X86Context& ctx, const char* clip, uint32_t frame) {
+    ctx.eax = flash::Text(clip);
+    CallGuest(ctx, flash::kCallValues, {flash::Text("gotoAndStop"), 0, 1, frame});
+}
+
+void Rewind(X86Context& ctx, const char* clip) {
+    ctx.edi = 1;
+    GoToFrame(ctx, clip, CallGuest(ctx, flash::kNewInteger, {}));
+}
+
+// the move sound's clip runs up to a fifth of a second and stays silent when started again before its end
+void ReadyMoveSound(X86Context& ctx) { Rewind(ctx, "_level4.SNDChange"); }
+
+// the selection bar slides for as long as a button fades in, a third of a second, so both buttons skip their fades
+void MoveFocus(X86Context& ctx, uint32_t button) {
+    ReadyMoveSound(ctx);
+    Rewind(ctx, kFocusedClip);
+    ctx.eax = flash::Text("_level4.MyMenu");
+    CallGuest(ctx, flash::kCallValues, {flash::Text("ChangeFocusButton"), 0, 1, button});
+    if (uint32_t lit = Member(ctx, button, "HighlightFrame")) GoToFrame(ctx, kFocusedClip, lit);
+}
+
+// above 30 fps the wheel can leave a button and return within one Flash frame, and the script lets it fade out
+void KeepLit(X86Context& ctx, uint32_t button) {
+    uint32_t members = Members(ctx, button);
+    uint32_t clip = Find(members, "movieClip");
+    if (!flash::Playing(clip)) return;
+    uint32_t data = R32(clip + flash::kClipData);
+    bool lit = float(R32(data + flash::kDataFrame) + 1) == Number(Find(members, "HighlightFrame"));
+    if (lit) W32(data + flash::kDataFlags, R32(data + flash::kDataFlags) & ~flash::kDataPlaying);
+}
+
+// the input toward the aim: the focus moves to its button, then its value or input; an aim given or lost ends
 uint32_t ApplyAim(X86Context& ctx, const Node* buttons, size_t count, uint32_t focus) {
     const Node* at = std::find_if(buttons, buttons + count, [](const Node& n) { return n.object == g_aim.button; });
     if (!g_aim.button || at == buttons + count) {
         g_aim = {};
         return kNoInput;
     }
-    if (g_aim.button != focus) return at->step;
+    // a click waits a tick: the button may call the game as it lights up, and the game takes one call a tick
+    if (g_aim.button != focus) {
+        MoveFocus(ctx, g_aim.button);
+        return kNoInput;
+    }
     if (g_aim.value) {
         uint32_t input = ValueStep(ctx);
         if (!input) g_aim = {};
@@ -313,25 +351,16 @@ uint32_t ApplyAim(X86Context& ctx, const Node* buttons, size_t count, uint32_t f
 }
 
 // a page's script objects: the page, its MyMenu and the focused button
-struct MenuPage {
-    const char* name;
-    uint32_t root;
-    uint32_t list;
-    uint32_t focus;
-};
-
 // the input the cursor gives the page this tick
-uint32_t CursorInput(X86Context& ctx, const MenuPage& page, const Pointer& p) {
+uint32_t CursorInput(X86Context& ctx, uint32_t root, uint32_t focus, const Pointer& p) {
     Node buttons[kMaxNodes];
-    size_t count = Reach(ctx, page.focus, kButtonLinks, buttons);
-    if (page.list != g_logged_page) LOGI("menu cursor: page %s, %zu buttons", page.name, count);
-    g_logged_page = page.list;
+    size_t count = Reach(ctx, focus, kButtonLinks, buttons);
     // a click's aim holds while the cursor stays on its button
     if (p.moved || p.click) {
-        Aim over = Point(ctx, buttons, count, Member(ctx, page.root, "MyMap"), p);
+        Aim over = Point(ctx, buttons, count, Member(ctx, root, "MyMap"), p);
         if (p.click || over.button != g_aim.button) g_aim = over;
     }
-    uint32_t input = ApplyAim(ctx, buttons, count, page.focus);
+    uint32_t input = ApplyAim(ctx, buttons, count, focus);
     if (!input && p.down) input = Slide(ctx, buttons[0].members, p.x, p.y);
     return input;
 }
@@ -383,17 +412,24 @@ void Menu(X86Context& ctx, uint32_t ui) {
         g_aim = {};
         return;
     }
+    KeepLit(ctx, focus);
     p.moved = p.x != seen_x || p.y != seen_y;
-    seen_x = p.x;
-    seen_y = p.y;
-    // the pad or the keys act this tick
-    if (R32(ui + kMenuInput)) {
+    bool other_input = R32(ui + kMenuInput);  // the pad or the keys act this tick
+    // buttons slide in under a resting cursor, so the last move counts until they stop
+    if (other_input || !flash::Playing(Member(ctx, root, "Main"))) {
+        seen_x = p.x;
+        seen_y = p.y;
+    }
+    if (other_input) {
         g_aim = {};
         return;
     }
     uint32_t input = kNoInput;
-    if (p.moved || p.down || g_aim.button) input = CursorInput(ctx, {name, root, list, focus}, p);
-    if (!input && wheel) input = wheel > 0 ? kInputUp : kInputDown;
+    if (p.moved || p.down || g_aim.button) input = CursorInput(ctx, root, focus, p);
+    if (!input && wheel) {
+        ReadyMoveSound(ctx);
+        input = wheel > 0 ? kInputUp : kInputDown;
+    }
     if (input) W32(ui + kMenuInput, input);
 }
 

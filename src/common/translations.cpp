@@ -24,6 +24,7 @@ constexpr Entry kEntries[] = {
     {"GENERAL", {u"Général", u"Allgemein", u"Generale", u"General"}},
     {"DISPLAY", {u"Affichage", u"Anzeige", u"Video", u"Pantalla"}},
     {"GRAPHICS", {u"Graphismes", u"Grafik", u"Grafica", u"Gráficos"}},
+    {"GAMEPLAY", {u"Jouabilité", u"Gameplay", u"Gameplay", u"Jugabilidad"}},
     {"TEXTURES", {u"Textures", u"Texturen", u"Texture", u"Texturas"}},
     {"TEXTURE REPLACEMENT", {u"Remplacement des textures", u"Texturersetzung", u"Sostituzione delle texture", u"Reemplazo de texturas"}},
     {"TEXTURE DUMPING", {u"Extraction des textures", u"Texturextraktion", u"Estrazione delle texture", u"Extracción de texturas"}},
@@ -54,11 +55,13 @@ constexpr Entry kEntries[] = {
     {"DRAW DISTANCE", {u"Distance d'affichage", u"Sichtweite", u"Distanza visiva", u"Distancia de dibujado"}},
     {"AMBIENT OCCLUSION", {u"Occlusion ambiante", u"Ambient Occlusion", u"Occlusione ambientale", u"Oclusión ambiental"}},
     {"RELOAD BLUR", {u"Flou au rechargement", u"Nachlade-Unschärfe", u"Sfocatura in ricarica", u"Desenfoque al recargar"}},
+    {"AIM DOWN SIGHTS", {u"Visée avec la mire", u"Über Kimme und Korn zielen", u"Mira dal mirino", u"Apuntar con la mira"}},
     {"SKIP INTROS", {u"Passer les intros", u"Intros überspringen", u"Salta introduzione", u"Saltar introducción"}},
     {"MENU ANIMATIONS", {u"Animations des menus", u"Menüanimationen", u"Animazioni dei menu", u"Animaciones de los menús"}},
     {"PAUSE ON FOCUS LOSS", {u"Pause en arrière-plan", u"Pause im Hintergrund", u"Pausa in background", u"Pausa en segundo plano"}},
     {"LANGUAGE", {u"Langue", u"Sprache", u"Lingua", u"Idioma"}},
     {"AUDIO OUTPUT", {u"Sortie audio", u"Audioausgabe", u"Uscita audio", u"Salida de audio"}},
+    {"VOICE VOLUME", {u"Volume des voix", u"Stimmenlautstärke", u"Volume delle voci", u"Volumen de las voces"}},
 
     // their values
     {"FULLSCREEN", {u"Plein écran", u"Vollbild", u"Schermo intero", u"Pantalla completa"}},
@@ -90,12 +93,16 @@ constexpr Entry kEntries[] = {
     {"INVERT X AXIS", {u"Inverser l'axe X", u"X-Achse umkehren", u"Inverti asse X", u"Invertir eje X"}},
     {"INVERT Y AXIS", {u"Inverser l'axe Y", u"Y-Achse umkehren", u"Inverti asse Y", u"Invertir eje Y"}},
     {"HOLD TO AIM", {u"Maintenir pour viser", u"Zum Zielen halten", u"Tieni premuto per mirare", u"Mantener para apuntar"}},
-    {"WALK SPEED", {u"Vitesse de marche", u"Gehgeschwindigkeit", u"Velocità di camminata", u"Velocidad al caminar"}},
     {"MOVE FORWARD", {u"Avancer", u"Vorwärts bewegen", u"Avanti", u"Avanzar"}},
     {"MOVE BACK", {u"Reculer", u"Rückwärts bewegen", u"Indietro", u"Retroceder"}},
     {"STRAFE LEFT", {u"Pas latéral à gauche", u"Seitwärts nach links", u"Spostamento laterale a sinistra", u"Desplazamiento lateral a la izquierda"}},
     {"STRAFE RIGHT", {u"Pas latéral à droite", u"Seitwärts nach rechts", u"Spostamento laterale a destra", u"Desplazamiento lateral a la derecha"}},
     {"WALK", {u"Marcher", u"Gehen", u"Cammina", u"Caminar"}},
+    {"SILVER WEAPONS", {u"Armes en argent", u"Silberne Waffen", u"Armi d'argento", u"Armas de plata"}},
+    {"SPRINT", {u"Sprinter", u"Sprinten", u"Scatto", u"Esprintar"}},
+    {"LEANING", {u"Se pencher", u"Lehnen", u"Sporgersi", u"Inclinarse"}},
+    {"LEAN LEFT", {u"Se pencher à gauche", u"Nach links lehnen", u"Sporgiti a sinistra", u"Inclinarse a la izquierda"}},
+    {"LEAN RIGHT", {u"Se pencher à droite", u"Nach rechts lehnen", u"Sporgiti a destra", u"Inclinarse a la derecha"}},
     {"CROUCH", {u"S'accroupir", u"Ducken", u"Chinati", u"Agacharse"}},
     {"FIRE", {u"Tirer", u"Feuern", u"Fuoco", u"Disparar"}},
     {"AIM", {u"Viser", u"Zielen", u"Mira", u"Apuntar"}},
@@ -149,6 +156,22 @@ constexpr Entry kEntries[] = {
     {"START", {u"Démarrer", u"Starten", u"Avvia", u"Iniciar"}},
     {"KEEP STILL", {u"Ne bougez pas", u"Nicht bewegen", u"Non muovere", u"No lo muevas"}},
 
+    // the title menu's own button
+    {"load mission", {u"Charger une mission", u"mission laden", u"Carica missione", u"Cargar misión"}},
+
+    // the pause menu's button and what it asks, worded as the game's own restart
+    {"load checkpoint", {u"Charger la sauvegarde", u"kontrollpunkt laden", u"Carica checkpoint", u"Cargar punto de control"}},
+    {"Progress since the last checkpoint will be lost!  are you sure you want to load it?",
+     {u"La progression depuis le dernier point de sauvegarde sera perdue. Voulez-vous vraiment le charger ?",
+      u"alle fortschritte seit dem letzten kontrollpunkt gehen dadurch verloren. wirklich laden?",
+      u"Tutti i progressi dopo l'ultimo checkpoint andranno persi! Sei sicuro di volerlo caricare?",
+      u"¡Se perderá el progreso desde el último punto de control! ¿Seguro que quieres cargarlo?"}},
+    {"Progress since the last checkpoint will be lost!  are you sure you want to quit?",
+     {u"La progression depuis le dernier point de sauvegarde sera perdue. Voulez-vous vraiment quitter ?",
+      u"alle fortschritte seit dem letzten kontrollpunkt gehen dadurch verloren. wirklich beenden?",
+      u"Tutti i progressi dopo l'ultimo checkpoint andranno persi! Sei sicuro di voler uscire?",
+      u"¡Se perderá el progreso desde el último punto de control! ¿Seguro que quieres salir?"}},
+
     // a hint's "PRESS (A) :" with the key in place of the button
     {"PRESS", {u"Appuyez sur", u"Drücke", u"Premi", u"Pulsa"}},
 
@@ -159,7 +182,10 @@ constexpr Entry kEntries[] = {
     {"APPLY", {u"Appliquer", u"Übernehmen", u"Applica", u"Aplicar"}},
     {"MOUSE", {u"Souris", u"Maus", u"Mouse", u"Ratón"}},
     {"KEYBOARD", {u"Clavier", u"Tastatur", u"Tastiera", u"Teclado"}},
-    {"Press a key or mouse button to bind, Escape cancels", {u"Appuyez sur une touche ou un bouton de souris, Échap pour annuler", u"Taste oder Maustaste drücken, Escape bricht ab", u"Premi un tasto o un pulsante del mouse, Esc per annullare", u"Pulsa una tecla o un botón del ratón, Escape para cancelar"}},
+    {"Reset * to default?", {u"Réinitialiser * ?", u"* zurücksetzen?", u"Ripristinare *?", u"¿Restablecer *?"}},
+    {"Reset", {u"Réinitialiser", u"Zurücksetzen", u"Ripristina", u"Restablecer"}},
+    {"Cancel", {u"Annuler", u"Abbrechen", u"Annulla", u"Cancelar"}},
+    {"Escape cancels", {u"Échap pour annuler", u"Escape bricht ab", u"Esc per annullare", u"Escape para cancelar"}},
     {"Right click or Delete clears the key", {u"Clic droit ou Suppr pour effacer la touche", u"Rechtsklick oder Entf löscht die Taste", u"Clic destro o Canc per cancellare il tasto", u"Clic derecho o Supr para borrar la tecla"}},
 };
 

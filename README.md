@@ -75,7 +75,7 @@ This port was created using the [Xbox XBE Recomp](https://github.com/TGP482/Xbox
 ## Installation
 - Put your game files in the `assets` folder. This can be an ISO, or the extracted data files, of the USA or Europe release.
 - Run `BLACK.exe`. The first start compiles the game's code for your PC, this only happens once.
-- Recomp settings can be adjusted in the in-game options menu while the game is running, or through the Settings overlay, which is opened with F10 by default.
+- Recomp settings can be adjusted in the in-game options menu while the game is running, or through the Settings overlay, which is opened with F10 by default, or Back and Start together on a controller.
 <img width="1920" height="1080" alt="{5852D359-24A0-48C8-9319-07C3A619E355}" src="https://github.com/user-attachments/assets/e0156eb8-c1b5-49d9-ab93-3abb46bf5f47" />
 
 
@@ -96,7 +96,7 @@ This port was created using the [Xbox XBE Recomp](https://github.com/TGP482/Xbox
 
 ### Graphics
 - **Renderer** - Choose between DirectX 12, DirectX 11 and Vulkan, which can be switched while the game is running.
-- **Anti Aliasing** - Enables 2x, 4x or 8x MSAA to smooth jagged edges while preserving a sharp image, TAA,or AMD FSR 3.
+- **Anti Aliasing** - Enables 2x, 4x or 8x MSAA to smooth jagged edges while preserving a sharp image, TAA, or AMD FSR 3.
 - **Subpixel Morphological Antialiasing (SMAA)** - Enables SMAA to smooth jagged edges across the whole frame with a softer image. SMAA also smooths alpha-tested edges such as fences and foliage, and can be combined with MSAA.
 - **Anisotropic Filtering** - Forces the selected anisotropic filtering level on all textures.
 - **Draw Distance** - Increases the level of detail and draw distances past the game's values: 2x, 4x, 8x, 12x or 16x.
@@ -113,9 +113,17 @@ This port was created using the [Xbox XBE Recomp](https://github.com/TGP482/Xbox
 - **Controller** - Controller with SDL3 support and additional features.
 - **Gyro Aiming** - Adds gyro aiming for controllers with motion sensors, such as the DualSense, DualShock 4 and Switch Pro Controller, with adjustable sensitivity. Works together with the right stick.
 
+### Gameplay
+- **Sprint** - Adds a sprinting mechanic to the game, off by default.
+- **Leaning** - Adds leaning left and right with the keyboard and mouse, off by default.
+- **Aim Down Sights** - Raises the gun to the eye when aiming, off by default.
+- **Silver Weapons** - Lets you turn off the silver weapons and unlimited ammo unlocked by finishing the game.
+
 ### General
 - **Skip Intro** - Skips the intro logos.
 - **Pause On Focus Loss** - Pauses the game and its sound while the window is in the background or minimized.
+- **Checkpoint Saving** - Keeps your last checkpoint after closing the game, and lets you load it from the main menu or pause menu.
+- **Voice Volume** - Adjusts the volume of dialogue and radio communications.
 
 ### Miscellaneous
 - **Custom Menu Cursor** - Place a `cursor.png` (or `cursor.dds`) beside the exe to replace the Windows arrow in the game's menus.

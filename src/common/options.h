@@ -17,7 +17,7 @@ inline constexpr bool kCustomTexturesDefault = false;  // texture replacement, o
 
 struct Options {
     std::string monitor;  // its device name, \\.\DISPLAY2; empty the primary
-    bool skip_intros = false;  // logos at boot and the film after pressing start
+    bool skip_intros = false;  // the boot goes straight to the main menu
     bool fps_counter = false;
     uint32_t fmv_scale = 0;  // 4:3 films on a wider screen: 0 fill it, top and bottom cut; 1 kept 4:3
     uint32_t colour_blind = 0;  // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
@@ -37,21 +37,25 @@ struct Options {
     bool hold_aim = true;  // scopes too, keyboard and mouse
     uint32_t fov = 70;  // horizontal degrees on a 4:3 frame, 70 is the game's
     uint32_t viewmodel_fov = 70;  // the gun and arms, the same measure
-    uint32_t walk_speed = 50;  // percent of running, while the walk key is held
     uint32_t audio_output = 0;  // audio::kOutputAuto, kOutputStereo, kOutputSurround or kOutputMono
+    uint32_t voice_volume = 100;  // percent, the soldiers' voices and the radio
     std::string language = "auto";  // "auto" (the Windows display language) or one of kLanguages
     bool smaa = false;  // over the finished frame, HUD included; combines with msaa
     bool pause_on_focus_loss = true;  // the game and its sound stop while the window is in the background
     bool aim_assist = true;  // the game's pull to targets on a controller, never on the keyboard and mouse
     bool controller_hold_aim = false;  // scopes too; off is the game's own, held to aim and scopes toggled
-    float controller_sensitivity = 1.0f;  // horizontal, times the game's right stick look speeds
-    float controller_vertical_sensitivity = 1.0f;
+    float controller_sensitivity = 1.0f;  // horizontal, times the game's right stick look speed across
+    float controller_vertical_sensitivity = 1.0f;  // times the same speed
     float controller_aim_horizontal_sensitivity = 1.0f;  // while the view is zoomed in, in place of the stick's
     float controller_aim_vertical_sensitivity = 1.0f;
     bool invert_controller_x = false;  // the Y axis is the game's own invert look
     float controller_dead_zone = 0.0f;  // 0 the game's own kGameDeadZone
     uint32_t rumble_intensity = 100;  // percent of the game's vibration
     gyro::Settings gyro;  // the controller's gyro turns the view, beside the right stick
+    bool sprint = false;  // sprint.cpp
+    bool lean = false;  // lean.cpp, keyboard and mouse
+    bool aim_down_sights = false;  // sights.cpp
+    bool silver_weapons = true;  // off: guns stay normal with normal ammunition, unlocked or not
     bool menu_animations = true;  // off: menu pages and the pause menu change without sliding in and out
     std::map<std::string, std::string> keys;  // action id to key names, absent is the default
 };

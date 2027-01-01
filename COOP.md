@@ -104,7 +104,7 @@ Dropped health packs use the enemy wave ID. The shared drop decision uses a dete
 
 ## Reproduce the tests
 
-The working base is BLACK upstream 4594c03 and XboxXBE-Recomp SDK 5698638a with Clang 20.1.8. The existing assets junction uses the extracted USA files in the sibling upstream folder. Keep that folder in place. A new build requires the user's own game files. Use build.bat from this checkout.
+The working base is BLACK upstream 6091771 and XboxXBE-Recomp SDK 204eb0e0 with Clang 20.1.8. The existing assets junction uses the extracted USA files in the sibling upstream folder. Keep that folder in place. A new build requires the user's own game files. Use build.bat from this checkout.
 
 From the stable folder, run tests/run.ps1 for the MinGW network and projection tests. Run tests/campaign.ps1 separately to launch the isolated campaign pair and exercise movement, aim and shooting. The script reads the trace files under out/smoke-host and out/smoke-guest. Set BLACK_STANDIN=1 in the test environment to enable the Veblensk experiment. With the experiment enabled, the script checks soldier creation, positive and negative pitch, a movement clip, sustained standing idle after walking, a living enemy update and shot replay counts. Inspect visual appearance separately. The visual soldier test was done separately. Close other BLACK instances first so both UDP ports are free.
 

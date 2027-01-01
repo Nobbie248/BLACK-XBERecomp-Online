@@ -15,13 +15,15 @@
 
 #include "app/app.h"
 #include "game/coop.h"
+#include "app/panel.h"
 #include "audio/audio.h"
 #include "sound/peer.h"
 #include "common/menu.h"
+#include "common/updates.h"
+#include "common/menu_font.h"
 #include "common/monitor.h"
 #include "common/mouse_keyboard.h"
 #include "common/options.h"
-#include "core/log.h"
 
 bool CoopNaming();
 namespace game {
@@ -34,16 +36,34 @@ static std::atomic<int> chatRelease{};
 constexpr uint32_t kHostApplyDisplay = WM_APP + 1;  // main.cpp's kApplyDisplay
 constexpr intptr_t kKeyWasDown = 1 << 30;  // WM_KEYDOWN lParam: a held key's repeat
 
-// the panel shows the system arrow, the game's menus their own cursor, play none
+// the game's menus have their own cursor, play none
 HCURSOR WindowCursor() {
-    if (app::MenuOpen()) return LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));  // IDC_ARROW
     if (input::CursorShown()) return static_cast<HCURSOR>(app::CursorImage());
     return nullptr;
+}
+
+// The panel only knows F10: the key bound to it goes there as F10, an F10 bound to something else doesn't. Escape
+// answers a key capture instead
+uintptr_t PanelKey(uintptr_t wp) {
+    if (input::PanelKey(int(wp))) return VK_F10;
+    return wp == VK_F10 || (wp == VK_ESCAPE && app::Capturing()) ? 0 : wp;
 }
 
 // the panel's keys and the mouse; F3 and the display mode stay with the host
 bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
     using namespace app;
+    bool key = msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP;
+    const bool overlay = MenuOpen() && !panel::IsOpen();
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
+        ((overlay && wp == VK_ESCAPE) || ((overlay || coop::typing()) && input::PanelKey(int(wp))))) {
+        if (!(lp & kKeyWasDown)) {
+            if (updates::reviewing()) updates::closeReview();
+            else ReconnectInput(false, true);
+        }
+        *result = 0;
+        return true;
+    }
+    if (panel::Message(hwnd, msg, key ? PanelKey(wp) : wp, lp, result)) return true;
     switch (msg) {
         case WM_CREATE:
             UpdateSplashMonitor();
@@ -82,11 +102,6 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
                 *result = 0;
                 return true;
             }
-            if (!(lp & kKeyWasDown) && input::PanelKey(int(wp))) {
-                ToggleMenu();
-                *result = 0;
-                return true;
-            }
             if (!(lp & kKeyWasDown) && !MenuOpen() && input::HudKey(int(wp))) {
                 g_hide_hud = !g_hide_hud;
                 *result = 0;
@@ -97,7 +112,6 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
                 *result = 0;
                 return true;
             }
-            if (msg == WM_KEYDOWN && wp == VK_ESCAPE && MenuOpen() && !Capturing()) ToggleMenu();
             break;
         case WM_SYSCOMMAND:
             // a bound Alt must not open the window menu
@@ -116,7 +130,7 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
             if (LOWORD(wp) == WA_INACTIVE) input::ReleaseCursor();
             break;
         case WM_SETCURSOR:
-            if (LOWORD(lp) == HTCLIENT) {
+            if (LOWORD(lp) == HTCLIENT && !MenuOpen()) {
                 SetCursor(WindowCursor());
                 *result = TRUE;
                 return true;
@@ -132,7 +146,6 @@ void UpdateTriggerRest(int port, input::Pad& pad) {
     constexpr uint8_t kReleased = 0x20;
     constexpr int kLeftTrigger = 6;
     static std::atomic<uint8_t> rested[4];  // bit 0 left trigger, bit 1 right
-    static std::atomic<bool> logged;
     if (port < 0 || port > 3) return;
     if (!pad.connected) {
         rested[port] = 0;
@@ -143,7 +156,6 @@ void UpdateTriggerRest(int port, input::Pad& pad) {
         uint8_t bit = uint8_t(1u << t);
         if (value <= kReleased) rested[port] |= bit;
         if (rested[port] & bit) continue;
-        if (!logged.exchange(true)) LOGR("input: controller %d trigger pressed before a release, ignored", port + 1);
         value = 0;
     }
 }
@@ -171,6 +183,7 @@ void Pad(int port, input::Pad& pad) {
     if (port == 0) pad.connected = true;
     if (Opt().invert_controller_x) pad.rx = int16_t(-1 - pad.rx);  // not plain negation: -32768 has no positive
     ApplyDeadZone(pad, Opt().controller_dead_zone);
+    if (!app::MenuOpen() || app::panel::IsOpen()) app::panel::Pad(port, pad);
     bool confirm=pad.analog[0]>64,back=pad.analog[1]>64;
     const auto pack = port==0 && coop::seat() && coop::inMission() && !coop::pausePage() &&
         !coop::endScreen() && !coop::spectating() ? coop::packLayout() : coop::PackLayout{};
@@ -356,6 +369,7 @@ void Init() {
         app::Get().custom_textures = kCustomTexturesDefault;
         app::Get().fps_cap = app::kFpsCapRefresh;
     }
+    app::InitMenu();
     BootLanguage();  // latched before the panel can change the setting
     input::LoadBindings();
     audio::SetOutputMode(Opt().audio_output);
@@ -417,7 +431,6 @@ const app::GameInfo app::kGame = {
                 {"invert_mouse_x", &game::Opt().invert_mouse_x, nullptr},
                 {"invert_controller_x", &game::Opt().invert_controller_x, nullptr},
                 {"hold_aim", &game::Opt().hold_aim, nullptr},
-                {"walk_speed", nullptr, &game::Opt().walk_speed},
                 {"fov", nullptr, &game::Opt().fov},
                 {"msaa", nullptr, &game::Opt().msaa},
                 {"taa", &game::Opt().taa, nullptr},
@@ -428,6 +441,7 @@ const app::GameInfo app::kGame = {
                 {"ambient_occlusion", nullptr, &game::Opt().ambient_occlusion},
                 {"viewmodel_fov", nullptr, &game::Opt().viewmodel_fov},
                 {"audio_output", nullptr, &game::Opt().audio_output},
+                {"voice_volume", nullptr, &game::Opt().voice_volume},
                 {"controller_hold_aim", &game::Opt().controller_hold_aim, nullptr},
                 {"aim_assist", &game::Opt().aim_assist, nullptr},
                 {"rumble_intensity", nullptr, &game::Opt().rumble_intensity},
@@ -436,6 +450,10 @@ const app::GameInfo app::kGame = {
                 {"gyro_button", nullptr, &game::Opt().gyro.button},
                 {"gyro_button_mode", nullptr, &game::Opt().gyro.button_mode},
                 {"gyro_recenter_button", nullptr, &game::Opt().gyro.recenter_button},
+                {"sprint", &game::Opt().sprint, nullptr},
+                {"lean", &game::Opt().lean, nullptr},
+                {"aim_down_sights", &game::Opt().aim_down_sights, nullptr},
+                {"silver_weapons", &game::Opt().silver_weapons, nullptr},
                 {"menu_animations", &game::Opt().menu_animations, nullptr}},
     .load = game::Load,
     .save = game::Save,
@@ -446,4 +464,5 @@ const app::GameInfo app::kGame = {
     .ui = app::DrawUi,
     .pad = game::Pad,
     .rumble = game::Rumble,
+    .picture_font = game::MenuFont,
 };

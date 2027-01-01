@@ -479,7 +479,6 @@ private:
     // the camera's pass, its draws' last constants, its motion target and TAA's histories
     ScenePass pass_;
     MotionHistory motion_history_;
-    MotionStats motion_stats_;
     PassTarget motion_;
     PassTarget history_[2];
     uint32_t taa_now_ = 0;   // TAA writes history_[taa_now_] next
@@ -1144,9 +1143,8 @@ void D3D11Backend::SceneBegin(const State& s) {
     pass_.open = false;
     Target* rt = game::Temporal() ? EnsureTarget(s.rt, false) : nullptr;
     if (!rt || rt->samples != 1 || !EnsureSceneTargets(rt->w, rt->h)) return;
-    bool keep = pass_.Begin(s.rt.data, presents_);
+    bool keep = pass_.Begin(s.rt.data, *rt, presents_);
     motion_history_.Begin(keep);
-    motion_stats_.kept += keep ? 1 : 0;
     const float none[4] = {kNoMotion, kNoMotion, 0, 0};
     ctx_->ClearRenderTargetView(motion_.rtv.Get(), none);
 }
@@ -1185,7 +1183,6 @@ bool D3D11Backend::WantsMotion(const State& s, const Assembled& a) const {
 // b2 last frame's vertex program constants of the same draw, b3 its fixed function matrix and the jitter
 void D3D11Backend::UploadMotionConstants(const State& s, const DrawShaders& sh, const DrawConstants& c,
                                          uint64_t signature) {
-    auto t = PerfClock::now();
     const void* now = sh.prog ? static_cast<const void*>(s.vsc.data()) : c.wvp;
     uint32_t size = sh.prog ? sizeof(s.vsc) : sizeof(c.wvp);
     const auto* bytes = static_cast<const uint8_t*>(now);
@@ -1200,9 +1197,6 @@ void D3D11Backend::UploadMotionConstants(const State& s, const DrawShaders& sh, 
     WriteConstants(motion_cb_.Get(), &m, sizeof(m));
     ID3D11Buffer* cbs[2] = {last_cb_.Get(), motion_cb_.Get()};
     ctx_->VSSetConstantBuffers(2, 2, cbs);
-    motion_stats_.ms += PerfMs(t);
-    motion_stats_.draws++;
-    motion_stats_.matched += last ? 1 : 0;
 }
 
 constexpr uint64_t kTaaPassKey = 0x7AA;
@@ -1235,7 +1229,6 @@ void D3D11Backend::ResolveTaa(const State& s, Target& rt, Target& ds) {
     MarkDrawn(rt);
     taa_now_ ^= 1;
     taa_last_ = presents_ + 1;
-    motion_stats_.Resolved();
 }
 
 // a depth buffer drawn as colour into another depth buffer's memory: copied as depth
@@ -1255,6 +1248,7 @@ bool D3D11Backend::DepthCopy(const State& s) {
     if (cap_.file) fprintf(cap_.file, "%04u depth copy %08X to %08X\n", cap_.i++, src.data, dst.data);
     if (!DepthPass(from.srv, false, dst.dsv.Get(), dst.w, dst.h)) return false;
     MarkDrawn(dst);
+    pass_.DepthCopied(dst, presents_);
     return true;
 }
 
@@ -1695,7 +1689,9 @@ void D3D11Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
     }
-    WriteConstants(vsc_cb_.Get(), s.vsc.data(), sizeof(s.vsc));
+    auto vsc = s.vsc;
+    pass_.FollowDepth(bound_ds_, vsc[0].data());
+    WriteConstants(vsc_cb_.Get(), vsc.data(), sizeof(vsc));
     WriteConstants(dc_cb_.Get(), &c, sizeof(c));
     ID3D11Buffer* cbs[2] = {vsc_cb_.Get(), dc_cb_.Get()};
     ctx_->VSSetConstantBuffers(0, 2, cbs);

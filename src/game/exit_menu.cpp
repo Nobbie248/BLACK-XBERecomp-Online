@@ -1,4 +1,5 @@
-// Quit on the main menu, as the SCDA recomp has: a QUIT button under the title menu's own opens the game's
+// The title menu's own buttons. LOAD MISSION opens the mission select, as continue mission did before it loaded the
+// last save (checkpoints.cpp); options and the profile move down a row. QUIT, as the SCDA recomp has, opens the game's
 // ConfirmWarning page with its unused "are you sure you want to quit?" text. Yes closes the window, No goes back.
 // Back on the title menu, which did nothing on the console, opens the same page. The page is the pause menu's and
 // plays PAudio's sound ids, which the front end's FEAudio bank holds other sounds under, so they are mapped.
@@ -28,6 +29,7 @@
 #include "core/log.h"
 #include "game/flash.h"
 #include "game/layout.h"
+#include "game/menu_effects.h"
 #include "xdk/hle.h"
 
 #include "../common/coop_build.h"
@@ -35,8 +37,6 @@ namespace game { void SetOddsHealth(bool); bool CoopRow(X86Context&,unsigned,uin
 bool MenuPointerSeeking();
 using namespace kernel;
 using namespace layout;
-using flash::kClipData;
-using flash::kSprite;
 using flash::Member;
 
 namespace {
@@ -51,22 +51,51 @@ constexpr uint32_t kQuitId = 0x4A8272D7;         // FE_QUIT
 constexpr uint32_t kQuitQuestionId = 0x50756353;  // "are you sure you want to quit?"
 
 constexpr char kConfirmPage[] = "ConfirmWarning";
-constexpr char kQuitText[] = "$FE_QUIT";
+constexpr float kPitch = 25.0f;  // between the stock buttons
+
+// buttons under the stock ones: their clips, the flashes on them and the first one's depth, the others' over it
 constexpr char kCoop[] = "CoopButton";
 constexpr char kButtonName[] = "QuitButton";
-constexpr char kButtonDepth[] = "100";
-constexpr float kPitch = 25.0f;  // between the stock buttons
+// The title without Continue skips the first entry.
+constexpr const char* kAdded[] = {"RC_Profile", kCoop, "UpdateButton", kButtonName};
+constexpr const char* kFlashes[] = {"RC_Flash0", "RC_Flash1", "RC_Flash2", "RC_Flash3"};
+constexpr int kMostAdded = int(std::size(kAdded));
+constexpr int kButtonDepth = 100;
+constexpr int kFlashDepth = kButtonDepth + kMostAdded;
+
+struct Entry {
+    const char* text;
+    const char* page;  // the page it opens
+};
+constexpr Entry kQuit = {"$FE_QUIT", kConfirmPage};
+constexpr Entry kNone = {};
+
+// a stock button that takes another's place in the list
+struct Renamed {
+    const char* button;
+    const char* clip;
+    Entry entry;
+};
 
 struct TitleMenu {
     const char* page;
     const char* last_clip;  // in Main.TextAnim, ours goes under it
     const char* first;      // the ring's first and last button objects
     const char* last;
+    int flash;    // the last button's flash in Main.TextAnim, its depth and the frame it plays from
+    int flash_frame;
+    int added;  // how many go under the last
+    Entry add[kMostAdded];
+    int renamed;
+    Renamed rename[2];
 };
 // as the game loads them (0x1F8BF2, 0x1F8C04); longest name first, they are compared by prefix
 constexpr TitleMenu kTitleMenus[] = {
-    {"blacktitlemenu2", "options_text", "startButton", "optionsButton"},
-    {"blacktitlemenu", "operatorprofile_text", "continueButton", "profileButton"},
+    {"blacktitlemenu2", "options_text", "startButton", "optionsButton", 7, 46, 3, {kNone, kNone, kQuit}, 0, {}},
+    {"blacktitlemenu", "operatorprofile_text", "continueButton", "profileButton", 11, 49,
+     4, {{"$FE_OPERATORPROFILE", "OperatorProfile"}, kNone, kNone, kQuit},
+     2, {{"optionsButton", "options_text", {"$RC_LOADMISSION", "MissionModeSelect"}},
+         {"profileButton", "operatorprofile_text", {"$FE_OPTIONS", "OptionsMenuXbox"}}}},
 };
 
 // FEAudio's id for each PAudio id, by the clip that plays it: Select, Open, Error, Change, Close, Back
@@ -74,6 +103,12 @@ constexpr uint32_t kFrontEndSound[] = {8, 6, 7, 10, 5, 4};
 constexpr uint32_t kSoundArg = 4;  // the Flash sound callback's id, cdecl
 
 const TitleMenu* g_return = &kTitleMenus[1];  // the title menu No goes back to
+// A profile's Continue now resumes a solo checkpoint. Take the squad to the
+// native map screen through Load Mission, or Start on the no-profile page.
+const char* SquadStartButton(const TitleMenu& title) {
+    return title.renamed ? "optionsButton" : title.first;
+}
+
 bool g_confirm_ready = false;  // the page's No and back lead there
 bool restartQuestion = false;
 bool quitMission = false;
@@ -103,62 +138,71 @@ void SetConfirmText(X86Context& ctx, uint32_t binding, uint32_t id) {
 }
 
 // a stopped copy of the last stock button
-uint32_t CopyButton(X86Context& ctx, const TitleMenu& title, uint32_t holder, bool coop = false, int row = -1) {
+uint32_t CopyButton(X86Context& ctx, const TitleMenu& title, uint32_t holder, int row) {
     constexpr const char* rows[]={"CoHost","CoJoin","CoSetup","CoBack","CoName","CoStatus","CoPlayer","CoLives",
-        "CoRow06","CoRow07","CoRow08","CoRow09","CoRow10","CoRow11","CoRow12","CoRow13","CoRow14","CoRow15","CoDetails","CoTitle","CoBuild","UpdateButton"};
-    const char* name = row>=0?rows[row]:coop ? kCoop : kButtonName;
-    auto depth=std::to_string(102+row);
+        "CoRow06","CoRow07","CoRow08","CoRow09","CoRow10","CoRow11","CoRow12","CoRow13","CoRow14","CoRow15","CoDetails","CoTitle","CoBuild"};
     std::string path = std::string("_level4.Main.TextAnim.") + title.last_clip;
-    uint32_t function = flash::Text("duplicateMovieClip");
-    ctx.eax = flash::Text(path.c_str());
-    CallGuest(ctx, flash::kCall, {function, 0, 2, flash::Text(name), flash::Text(row>=0?depth.c_str():coop ? "101" : kButtonDepth)});
-    uint32_t clip = Member(ctx, holder, name);
-    if (flash::Type(clip) != kSprite) return 0;
-    uint32_t data = R32(clip + kClipData);
-    W32(data + flash::kDataFlags, R32(data + flash::kDataFlags) & ~flash::kDataPlaying);
-    return clip;
+    return flash::Copy(ctx, holder, path.c_str(), rows[row], kFlashDepth + kMostAdded + row);
+}
+
+// the button and its text lead to the entry's page
+bool SetEntry(X86Context& ctx, uint32_t button, uint32_t clip, const Entry& entry) {
+    uint32_t field = flash::FindField(clip, nullptr);
+    if (!button || !field || !flash::Set(ctx, field, "variable", flash::String(ctx, entry.text))) return false;
+    return flash::Set(ctx, button, "actionSelectPage", flash::String(ctx, entry.page));
 }
 
 // it keeps its place under the last stock button, which the page fades in
-void Follow(uint32_t button, uint32_t lead) {
+void Follow(uint32_t button, uint32_t lead, int row = 0) {
     G<float>(button + flash::kClipX) = G<float>(lead + flash::kClipX);
-    G<float>(button + flash::kClipY) = G<float>(lead + flash::kClipY) + kPitch;
+    G<float>(button + flash::kClipY) = G<float>(lead + flash::kClipY) + kPitch * float(row + 1);
     std::memcpy(HostPtr(button + flash::kClipColours), HostPtr(lead + flash::kClipColours), flash::kColoursSize);
 }
 
-// the button joins the ring and asks the question; back asks it too
-bool JoinRing(X86Context& ctx, const TitleMenu& title, uint32_t root, uint32_t button) {
+// the step that failed, null once the buttons are in; back asks the quit question too
+const char* AddButtons(X86Context& ctx, const TitleMenu& title, uint32_t root, uint32_t holder, uint32_t lead) {
     uint32_t first = Member(ctx, root, title.first);
-    uint32_t last = Member(ctx, root, title.last);
+    uint32_t above = Member(ctx, root, title.last);
     uint32_t menu = Member(ctx, root, "MyMenu");
-    if (!first || !last || !menu || !flash::Button(ctx, button, first)) return false;
-    if (!flash::Set(ctx, button, "actionSelectPage", flash::String(ctx, kConfirmPage))) return false;
-    flash::Link(ctx, last, button);
-    flash::Link(ctx, button, first);
-    return flash::Set(ctx, menu, "mstrPageBack", flash::String(ctx, kConfirmPage));
+    if (!first || !above || !menu) return "find";
+    std::string from = std::string("_level4.Main.TextAnim.") + title.last_clip;
+    uint32_t buttons[kMostAdded] = {};
+    for (int i = 0; i < title.added; i++) {
+        buttons[i] = flash::Copy(ctx, holder, from.c_str(), kAdded[kMostAdded - title.added + i], kButtonDepth + i);
+        if (!buttons[i]) return "copy";
+        if (title.add[i].page) {
+            if (!SetEntry(ctx, buttons[i], buttons[i], title.add[i])) return "entry";
+        } else if (kAdded[kMostAdded - title.added + i] == kCoop) {
+            if (!game::CoopLabel(ctx, buttons[i])) return "co-op label";
+        } else if (!game::CoopRow(ctx, 21, buttons[i], updates::label(false))) return "update label";
+        Follow(buttons[i], lead, i);
+    }
+    CallGuest(ctx, flash::kRunActions, {R32(flash::kPlayer)});
+    for (int i = 0; i < title.added; i++) {
+        if (!flash::Button(ctx, buttons[i], first)) return "button";
+        flash::Link(ctx, above, buttons[i]);
+        above = buttons[i];
+    }
+    flash::Link(ctx, above, first);
+    for (int i = 0; i < title.renamed; i++) {
+        const Renamed& r = title.rename[i];
+        if (!SetEntry(ctx, Member(ctx, root, r.button), Member(ctx, holder, r.clip), r.entry)) return "rename";
+    }
+    return flash::Set(ctx, menu, "mstrPageBack", flash::String(ctx, kConfirmPage)) ? nullptr : "back";
 }
 
-// the step that failed, null once the button is in
-const char* AddButton(X86Context& ctx, const TitleMenu& title, uint32_t root, uint32_t holder, uint32_t lead) {
-    uint32_t button = CopyButton(ctx, title, holder);
-    if (!button) return "copy";
-    uint32_t field = flash::FindField(button, nullptr);
-    if (!field || !flash::Set(ctx, field, "variable", flash::String(ctx, kQuitText))) return "label";
-    uint32_t extra = CopyButton(ctx, title, holder, true);
-    if (!extra || !game::CoopLabel(ctx, extra)) return "co-op label";
-    auto update=CopyButton(ctx,title,holder,false,21);
-    if(!update || !game::CoopRow(ctx,21,update,updates::label(false))) return "update label";
-    Follow(extra, lead);
-    Follow(update, extra);
-    Follow(button, update);
-    CallGuest(ctx, flash::kRunActions, {R32(flash::kPlayer)});
-    if (!JoinRing(ctx, title, root, button) || !flash::Button(ctx, extra, Member(ctx, root, title.first)))
-        return "ring";
-    flash::Link(ctx, Member(ctx, root, title.last), extra);
-    if(!flash::Button(ctx,update,Member(ctx,root,title.first))) return "update ring";
-    flash::Link(ctx, extra, update);
-    flash::Link(ctx, update, button);
-    return nullptr;
+// each shows and flashes after the one above it, and the lines around the buttons take them in
+void PlayEffects(X86Context& ctx, const char* page, const TitleMenu& title, uint32_t holder) {
+    for (int i = 0; i < title.added; i++) {
+        uint32_t button = Member(ctx, holder, kAdded[kMostAdded - title.added + i]);
+        if (!button) return;
+        float y = G<float>(button + flash::kClipY);
+        effects::SetPath({page, y + effects::kLinesDrop});
+        int late = flash::Frame(holder) - title.flash_frame - effects::kFlashStep * (i + 1);
+        if (late < 0) G<float>(button + flash::kClipColours) = 0.0f;
+        if (late < 0 || late >= effects::kFlashWindow || Member(ctx, holder, kFlashes[i])) continue;
+        effects::CopyFlash(ctx, holder, flash::ChildAt(holder, title.flash), kFlashes[i], kFlashDepth + i, y);
+    }
 }
 
 void ReportOnce(const char* page, const char* what) {
@@ -206,7 +250,7 @@ static bool MakeRows(X86Context& ctx,const TitleMenu& title,uint32_t holder,uint
         if(b==Member(ctx,root,title.last)) break;
     }
     for(int i=0;i<=kCoopBuild;i++) {
-        auto row=CopyButton(ctx,title,holder,false,i);
+        auto row=CopyButton(ctx,title,holder,i);
         if(!row || !game::CoopRow(ctx,i,row,i==kCoopHeading?"CO-OP":i==kCoopBuild?"BUILD " BLACK_COOP_BUILD:" ") || ((i<5 || i==6 || (i>=8 && i<18)) && !flash::Button(ctx,row,like))) return false;
         lobbyRows[i]=row;
         Visible(row,false);
@@ -652,7 +696,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
     if(launchUntil>now) {
         W32(ui+kMenuInput,kNoInput);
         if(now>=pressAt && InputTaken(ui) && !R32(ui+kPageLeaving)) {
-            flash::Focus(ctx,Member(ctx,root,title.first));
+            flash::Focus(ctx,Member(ctx,root,SquadStartButton(title)));
             W32(ui+kMenuInput,kInputConfirm);
             pressAt=now+650;
         }
@@ -803,7 +847,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         briefing=LobbyBriefing();
         launchUntil=now+20000;
         pressAt=now+250;
-        flash::Focus(ctx,Member(ctx,root,title.first));
+        flash::Focus(ctx,Member(ctx,root,SquadStartButton(title)));
     }
     std::string missionLabel,lifeLabel;
     const char* labels[]={"","","","BACK"};
@@ -871,9 +915,9 @@ void UpdateButton(X86Context& ctx, uint32_t ui, const TitleMenu& title, uint32_t
     if (!flash::IsClip(lead)) return;
     if (uint32_t button = Member(ctx, holder, kButtonName)) {
         uint32_t extra = Member(ctx, holder, kCoop);
-        if (extra) {
-            Follow(extra, lead);
-        }
+        auto profile = title.renamed ? Member(ctx, holder, kAdded[0]) : 0;
+        if (profile) Follow(profile, lead);
+        if (extra) Follow(extra, profile ? profile : lead);
         auto update=Member(ctx,holder,"UpdateButton");
         if(update && extra) {
             Follow(update,extra);
@@ -897,6 +941,8 @@ void UpdateButton(X86Context& ctx, uint32_t ui, const TitleMenu& title, uint32_t
         Follow(button,update ? update : (extra ? extra : lead));
         if(extra && lobbyRows[0]) NativeLobby(ctx,ui,title,root,lead,extra,button);
         if(update) Visible(update,!lobbyOpen);
+        if(profile) Visible(profile,!lobbyOpen);
+        if(!lobbyOpen) PlayEffects(ctx, static_cast<const char*>(HostPtr(ui + kPageName)), title, holder);
         return;
     }
     if (R32(ui + kPageLeaving) || R32(ui + kPageAsked) == 1) return;
@@ -907,7 +953,7 @@ void UpdateButton(X86Context& ctx, uint32_t ui, const TitleMenu& title, uint32_t
     lobbyOpen=setup.nameRow=setup.naming=false;
     launchUntil=0;
     briefing=-1;
-    const char* failed = AddButton(ctx, title, root, holder, lead);
+    const char* failed = AddButtons(ctx, title, root, holder, lead);
     if(!failed && !MakeRows(ctx,title,holder,root)) { lobbyRows[0]=0; failed="co-op rows"; }
     if (failed) {
         ReportOnce(title.page, failed);

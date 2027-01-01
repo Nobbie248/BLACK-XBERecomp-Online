@@ -312,6 +312,10 @@ at = 0x162A20
 call = "GunEffectStart"
 
 [[hook]]
+at = 0x16300C
+call = "ShellStart"
+
+[[hook]]
 at = 0x1E285F
 call = "TracerStart"
 
@@ -409,6 +413,10 @@ call = "DrawListRoom"
 [[hook]]
 at = 0x124351
 call = "MenuTick"
+
+[[hook]]
+at = 0x1106A1
+call = "FlashStep"
 
 [[hook]]
 at = 0x1BB2BA
@@ -772,3 +780,161 @@ call = "StickLook"
 [[hook]]
 at = 0x124624
 call = "MenuAnimations"
+
+# src/game/volumes.cpp
+[[hook]]
+at = 0xB9B76
+call = "VoiceVolume"
+
+[[hook]]
+at = 0xB9504
+call = "VoiceVolume"
+
+[[hook]]
+at = 0x1FB34C
+call = "LoadVolumes"
+
+[[hook]]
+at = 0x114E68
+call = "SavedVolumes"
+
+# src/game/skip_intros.cpp
+[[hook]]
+at = 0x20F5CA
+call = "SkipToMenu"
+on_true = 0x20F5E7
+
+[[hook]]
+at = 0x11D079
+call = "SkipCredits"
+on_true = 0x11D091
+
+# src/game/menu_effects.cpp, after the Flash player's tick
+[[hook]]
+at = 0x12462A
+call = "MenuLines"
+
+# src/game/lean.cpp
+[[hook]]
+at = 0x1CC539
+call = "LeanInput"
+
+[[hook]]
+at = 0x1DFFF4
+call = "LeanView"
+
+# src/game/sights.cpp
+[[hook]]
+at = 0x1E6757
+call = "RaiseGun"
+
+# src/game/lean.cpp, once the gun is raised
+[[hook]]
+at = 0x1E6757
+call = "LeanGun"
+
+# src/game/sights.cpp
+[[hook]]
+at = 0x139F37
+call = "FadeCrosshair"
+
+[[hook]]
+at = 0x1CC539
+call = "AimSpeed"
+
+# src/game/hooks.cpp, past the checks for silver guns and the M16A2
+[[hook]]
+at = 0x1EE191
+call = "NormalWeapons"
+on_true = 0x1EE1F8
+
+# src/game/gun_sounds.cpp
+[[hook]]
+at = 0x1D5028
+call = "SilverGunSounds"
+
+# src/game/sprint.cpp
+[[hook]]
+at = 0x1CC539
+call = "SprintInput"
+
+[[hook]]
+at = 0x1E6757
+call = "SprintGun"
+
+[[hook]]
+at = 0x1F08BE
+call = "SprintAnimation"
+
+[[hook]]
+at = 0x18027A
+call = "SprintClip"
+
+[[hook]]
+at = 0x17B1EF
+call = "SprintBlend"
+
+# src/game/sprint_bind.cpp
+[[hook]]
+at = 0x1138AA
+call = "LoadSprintBind"
+
+[[hook]]
+at = 0x12042C
+call = "ChangeSprintBind"
+
+[[hook]]
+at = 0x113740
+call = "KeepSprintBind"
+
+# src/game/load_checkpoint.cpp
+[[hook]]
+at = 0x124374
+call = "CheckpointButton"
+
+[[hook]]
+at = 0x12462A
+call = "CheckpointRows"
+
+[[hook]]
+at = 0x1242FD
+call = "StartFromCheckpoint"
+on_true = 0x12431A
+
+# src/game/checkpoints.cpp, after the cursor's input
+[[hook]]
+at = 0x124374
+call = "ContinueButton"
+
+# the title menu at the boot, the page back from the difficulties
+[[hook]]
+at = 0x1F8BD2
+call = "HasSave"
+on_true = 0x1F8BFE
+
+[[hook]]
+at = 0x113915
+call = "HasSave"
+on_true = 0x113927
+
+# a mission entered, its level's data loaded
+[[hook]]
+at = 0x20CE3A
+call = "EnterMission"
+
+[[hook]]
+at = 0x1EDFD0
+call = "RestoreCheckpoint"
+
+# a restart from the pause menu, the mission done
+[[hook]]
+at = 0x124304
+call = "MissionRestarted"
+
+[[hook]]
+at = 0x20EB92
+call = "MissionFinished"
+
+[[hook]]
+at = 0x203EAB
+call = "NewProfile"

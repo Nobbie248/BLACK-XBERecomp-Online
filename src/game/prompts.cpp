@@ -18,7 +18,10 @@ using namespace kernel;
 
 namespace game {
 uint32_t OptionsText(uint32_t id);  // options_menu.cpp
+uint32_t CheckpointText(uint32_t id);  // load_checkpoint.cpp
+uint32_t MissionText(uint32_t id);  // checkpoints.cpp
 uint32_t SaveName(uint32_t id);  // profile_messages.cpp
+uint32_t SprintText(uint32_t id);  // sprint_bind.cpp
 bool Translated();  // language.cpp
 }
 
@@ -67,11 +70,21 @@ constexpr std::string_view kConsoleWords[][2] = {
     {"Xbox", "PC"},
 };
 
+// "hold (X) to swap" and to pick up: a key does it on the press
+constexpr std::string_view kHoldWords[][2] = {
+    {"hold %s", "press %s"},
+    {"Maintenez %s", "Appuyez sur %s"},
+    {"%s festhalten", "%s drücken"},
+    {"Premi senza rilasciare %s", "Premi %s"},
+    {"Mantener presionado %s", "Pulsa %s"},
+};
+
 // a string as this PC words it, on the keyboard with its keys; empty when it stays
 std::string Wording(uint32_t id, const std::string& pad, bool keyboard) {
     std::string text = pad;
     for (const auto& [from, to] : kConsoleWords) Replace(text, from, to);
     if (!keyboard) return text == pad ? std::string() : text;
+    for (const auto& [from, to] : kHoldWords) Replace(text, from, to);
     if (id == kConfirm) text = "(ENTER) " + text;
     else if (id == kBack || id == kBackspace) text = "(ESC) " + text;
     else if (std::find(std::begin(kPressStart), std::end(kPressStart), id) != std::end(kPressStart)) {
@@ -123,8 +136,20 @@ X86_FUNC(sub_001F3A80) {
         ctx.eax = text;
         return;
     }
+    if (uint32_t text = game::CheckpointText(id)) {
+        ctx.eax = text;
+        return;
+    }
+    if (uint32_t text = game::MissionText(id)) {
+        ctx.eax = text;
+        return;
+    }
     if (uint32_t name = game::SaveName(id)) {
         ctx.eax = name;
+        return;
+    }
+    if (uint32_t text = game::SprintText(id)) {
+        ctx.eax = text;
         return;
     }
     if (!ctx.eax) return;

@@ -1,12 +1,13 @@
 #include "d3d/motion.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstring>
 #include <utility>
 
-#include "core/log.h"
 #include "gpu/shaders.h"
+#include "kernel/kernel.h"
 
 namespace gpu {
 
@@ -20,6 +21,9 @@ const char* kMain = "VOut main(";
 const char* kPixelMain = "float4 main(VOut i, bool front : SV_IsFrontFace";
 const char* kPixelHead = ") : SV_Target {\n";
 const char* kPixelReturn = "return outc;";
+
+constexpr uint32_t kViewportOffset = 59;  // c-37
+constexpr uint32_t kHeaderData = 4;       // a resource header's address of its memory
 
 const char* kMotionOut = "    float4 mnow : TEXCOORD6;\n    float4 mlast : TEXCOORD7;\n";
 const char* kMotionConstants =
@@ -88,7 +92,7 @@ float Gap(const uint8_t* a, const uint8_t* b, uint32_t size, float limit) {
 
 }  // namespace
 
-bool ScenePass::Begin(uint32_t rt_data, uint64_t presents, uint32_t phases) {
+bool ScenePass::Begin(uint32_t rt_data, const TargetBase& target, uint64_t presents, uint32_t phases) {
     bool keep = begun + 1 == presents && flushed != begun;
     open = true;
     rt = rt_data;
@@ -97,6 +101,8 @@ bool ScenePass::Begin(uint32_t rt_data, uint64_t presents, uint32_t phases) {
     uint32_t i = jitters++ % phases + 1;
     jitter[0] = Halton(i, 2) - 0.5f;
     jitter[1] = Halton(i, 3) - 0.5f;
+    share[0] = jitter[0] / float(target.w);
+    share[1] = jitter[1] / float(target.h);
     return keep;
 }
 
@@ -112,13 +118,16 @@ void ScenePass::End() {
     has_last = has_camera;
 }
 
-void MotionStats::Resolved() {
-    constexpr uint64_t kMotionLogEvery = 1000;
-    if (++resolves % kMotionLogEvery) return;
-    LOGR("taa: %.3f ms a frame matching motion draws, %.0f draws, %.0f matched, %llu of %llu passes kept",
-         ms / kMotionLogEvery, double(draws) / kMotionLogEvery, double(matched) / kMotionLogEvery, kept,
-         kMotionLogEvery);
-    *this = {.resolves = resolves};
+void ScenePass::DepthCopied(const TargetBase& copy, uint64_t presents) {
+    std::erase(depth_copies, copy.data);
+    if (begun == presents) depth_copies.push_back(copy.data);
+}
+
+void ScenePass::FollowDepth(const TargetBase* depth, float* vsc) const {
+    if (!depth || std::ranges::find(depth_copies, depth->data) == depth_copies.end()) return;
+    float* offset = vsc + kViewportOffset * 4;
+    offset[0] += share[0] * float(depth->gw);
+    offset[1] += share[1] * float(depth->gh);
 }
 
 void MultiplyMatrix(const float a[16], const float b[16], float out[16]) {
@@ -189,11 +198,14 @@ void FillTaaConstants(const MotionCamera& now, const MotionCamera& last, const V
     MultiplyMatrix(moved, last.proj, c.back);
 }
 
+// s holds the render thread's copies of the title's headers, which move: the memory they name does not
 uint64_t DrawSignature(const State& s, uint64_t vkey, uint32_t prim, uint32_t start, uint32_t count) {
-    const uint32_t draw[5] = {prim, start, count, s.index_data, s.textures[0]};
+    auto memory = [](uint32_t header) { return header ? kernel::R32(header + kHeaderData) : 0; };
+    const uint32_t draw[5] = {prim, start, count, s.index_data, memory(s.textures[0])};
     uint64_t h = Hash(draw, sizeof(draw), vkey);
     for (const State::Stream& st : s.streams) {
-        if (st.vb) h = Hash(&st, sizeof(st), h);
+        const uint32_t stream[3] = {memory(st.vb), st.stride, st.offset};
+        if (st.vb) h = Hash(stream, sizeof(stream), h);
     }
     return h;
 }

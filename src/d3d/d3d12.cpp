@@ -563,7 +563,6 @@ private:
     uint32_t upscaled_h_ = 0;
     uint64_t fsr_last_ = 0;  // presents_ plus one when FSR last upscaled
     D3D12_GPU_VIRTUAL_ADDRESS vsc_gpu_ = 0;  // the draw's vertex constants as uploaded, still there next frame
-    MotionStats motion_stats_;
     // surfaces locked without a wait: copies in flight, the newest finished one goes to guest memory
     struct Late {
         ComPtr<ID3D12Resource> rb[kFrames];
@@ -1055,6 +1054,7 @@ bool D3D12Backend::DepthCopy(const State& s) {
     Transition(dst.res.Get(), dst.state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     if (!DepthPass(from, 1, Cpu(dsv_heap_.Get(), dst.view, dsv_inc_), dst.w, dst.h, Ms(dst))) return false;
     dst.drawn = true;
+    pass_.DepthCopied(dst, presents_);
     return true;
 }
 
@@ -1241,9 +1241,8 @@ void D3D12Backend::SceneBegin(const State& s) {
     float ratio = fsr_pass_ ? scale_ / scene_scale_ : 1.0f;
     uint32_t phases = uint32_t(std::ceil(kTaaPhases * ratio * ratio));
     // a match's constants are read where last frame uploaded them
-    bool keep = pass_.Begin(s.rt.data, presents_, phases);
+    bool keep = pass_.Begin(s.rt.data, *rt, presents_, phases);
     motion_history_.Begin(keep);
-    motion_stats_.kept += keep ? 1 : 0;
     Transition(scene_[0].Get(), scene_state_[0], D3D12_RESOURCE_STATE_RENDER_TARGET);
     const float none[4] = {kNoMotion, kNoMotion, 0, 0};
     cl_->ClearRenderTargetView(SceneView(0), none, 0, nullptr);
@@ -1297,7 +1296,6 @@ bool D3D12Backend::WantsMotion(const State& s, const Assembled& a) const {
 // the upload ring keeps a frame's uploads until kFrames presents later
 void D3D12Backend::UploadMotionConstants(const State& s, const DrawShaders& sh, const DrawConstants& c,
                                          uint64_t signature) {
-    auto t = PerfClock::now();
     const void* now = sh.prog ? static_cast<const void*>(s.vsc.data()) : c.wvp;
     uint32_t size = sh.prog ? sizeof(s.vsc) : sizeof(c.wvp);
     const auto* bytes = static_cast<const uint8_t*>(now);
@@ -1311,9 +1309,6 @@ void D3D12Backend::UploadMotionConstants(const State& s, const DrawShaders& sh, 
     std::memcpy(m->opt, opt, sizeof(opt));
     cl_->SetGraphicsRootConstantBufferView(4, last && sh.prog ? last->upload.gpu : vsc_gpu_);
     cl_->SetGraphicsRootConstantBufferView(5, mc.gpu);
-    motion_stats_.ms += PerfMs(t);
-    motion_stats_.draws++;
-    motion_stats_.matched += last ? 1 : 0;
 }
 
 // the scene, last frame's history, the motion and the depth into the next history, which then takes the scene's
@@ -1342,7 +1337,6 @@ void D3D12Backend::ResolveTaa(const State& s, Target& rt, Target& ds) {
     rt.drawn = true;
     taa_now_ ^= 1;
     taa_last_ = presents_ + 1;
-    motion_stats_.Resolved();
 }
 
 // FSR: the pass draws its colour and depth surfaces into targets of their own at the scene's scale, starting from what
@@ -2282,6 +2276,7 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
                                    GuestExtent size, DrawConstants& c) {
     Alloc vc = Upload(sizeof(s.vsc), 256);
     std::memcpy(vc.cpu, s.vsc.data(), sizeof(s.vsc));
+    pass_.FollowDepth(bound_ds_, reinterpret_cast<float*>(vc.cpu));
     Alloc dc = Upload(sizeof(DrawConstants), 256);
     FillSurfaceConstants(s, size, c);
     FillFogConstants(s, c);

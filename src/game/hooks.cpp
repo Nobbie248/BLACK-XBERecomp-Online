@@ -16,6 +16,7 @@
 #include "common/options.h"
 #include "core/input.h"
 #include "common/menu.h"
+#include "game/gun.h"
 #include "game/layout.h"
 #include "game/coop.h"
 #include "sound/peer.h"
@@ -218,13 +219,15 @@ void LodTangent(X86Context& ctx, uint8_t*) {
 constexpr float kNearPlane = 0.08f;  // every camera's, set once at renderer init
 
 // The list of the first person models, gun, arms and muzzle mesh: drawn at the viewmodel setting.
-// Wider than the game's 70 it shows parts nearer than the near plane, which are kept
+// Wider than the game's 70, raised to the eye or carried in a sprint it shows parts nearer than the near plane, which
+// are kept
 X86_EXTERN_FUNC(__imp__sub_00176F60);
 X86_FUNC(sub_00176F60) {
     bool list = ctx.esi == R32(kDisplay) + kDisplayDrawLists + kGunDrawList * kDrawListSize;
     if(list && (coop::spectating() || FailureView())) {ctx.esp+=4;return;}
     bool scale = list && g_gun != 1;
-    bool keep_near = list && game::Opt().viewmodel_fov > kGameFov;
+    bool moved = sights::Raised() > 0 || sprint::Carrying();
+    bool keep_near = list && (game::Opt().viewmodel_fov > kGameFov || moved);
     if (scale) d3d::ViewScale(g_gun);
     if (keep_near) d3d::NearDepth(kNearPlane);
     __imp__sub_00176F60(ctx, base);
@@ -298,6 +301,20 @@ void GunEffect(X86Context& ctx, uint8_t*) { ctx.eax = Follow(ctx.eax, ctx.edi, f
 // effects that start at one
 void GunEffectStart(X86Context& ctx, uint8_t*) { ctx.edx = Follow(ctx.edx, R32(ctx.ebx + kEffectOwner), false); }
 
+constexpr uint32_t kShellOwner = 8;  // ebp offset
+
+// eax where the gun throws out a shell, in the player's view: the game leaves out how the gun is held
+void ShellStart(X86Context& ctx, uint8_t*) {
+    if (ctx.eax == 0x5655C0 || R32(ctx.ebp + kShellOwner) != Player()) return;
+    static uint32_t copy = mem::AllocSystem(64, 16);
+    float* m = &G<float>(copy);
+    std::memcpy(m, HostPtr(ctx.eax), 64);
+    if (sights::Raised() > 0) sights::RaiseMatrix(m);
+    m[12] *= g_gun;
+    m[13] *= g_gun;
+    ctx.eax = copy;
+}
+
 // bullet and its shot
 constexpr uint32_t kBulletShot = 0x70;
 constexpr uint32_t kShotWeapon = 4;
@@ -306,23 +323,29 @@ constexpr uint32_t kShotWeapon = 4;
 void TracerStart(X86Context& ctx, uint8_t*) {
     uint32_t shot = R32(ctx.esi + kBulletShot);
     uint32_t weapon = shot ? R32(shot + kShotWeapon) : 0;
-    if (g_gun == 1 || !weapon || R32(weapon + kWeaponOwner) != Player()) return;
+    if (!weapon || R32(weapon + kWeaponOwner) != Player()) return;
     static uint32_t copy = mem::AllocSystem(16, 16);
     std::memcpy(HostPtr(copy), HostPtr(ctx.eax), 16);
     ctx.eax = copy;
+    if (sights::Raised() > 0) sights::RaisePoint(&G<float>(copy));
     OnGun(copy, true);
 }
 
 constexpr uint32_t kFromTracerA = 0x1DBAAB;  // return addresses of the two tracers
 constexpr uint32_t kFromTracerB = 0x1DC4D4;
 
-// The player's muzzle matrix: moved for the two tracers that start from it
+// The player's muzzle matrix: moved for the two tracers that start from it. All else, bullets too, gets the one at
+// the hip
 X86_EXTERN_FUNC(__imp__sub_001D2860);
 X86_FUNC(sub_001D2860) {
     uint32_t from = R32(ctx.esp);
     uint32_t out = R32(ctx.esp + 4);
+    bool tracer = from == kFromTracerA || from == kFromTracerB;
+    bool hip = !tracer && ctx.ecx == Player() && sights::Raised() > 0;
+    if (hip) sights::SwapGun();
     __imp__sub_001D2860(ctx, base);
-    if (g_gun != 1 && (from == kFromTracerA || from == kFromTracerB)) OnGun(out + kMatrixPosition, true);
+    if (hip) sights::SwapGun();
+    if (g_gun != 1 && tracer) OnGun(out + kMatrixPosition, true);
 }
 
 constexpr uint32_t kFrameCount = 0x2F4368;
@@ -855,12 +878,6 @@ X86_FUNC(sub_0012B3C0) {
     if(coop::enabled()) {ctx.eax=0;ctx.esp+=12;return;}
     __imp__sub_0012B3C0(ctx,base);
 }
-X86_EXTERN_FUNC(__imp__sub_001C8D20);
-X86_FUNC(sub_001C8D20) {
-    if(coop::enabled()) {ctx.esp+=4;return;}
-    __imp__sub_001C8D20(ctx,base);
-}
-
 using LifeClock=std::chrono::steady_clock;
 static LifeClock::time_point downAt,clearSince;
 static bool failedMission=false,localFallen=false;
@@ -6413,6 +6430,9 @@ void DrawListRoom(X86Context&, uint8_t*) {
 // reload animations start the screen blur
 bool ReloadBlur(X86Context&, uint8_t*) { return game::Opt().reload_blur; }
 
+// a mission loading: true loads it as a profile without the silver guns and the M16A2 would
+bool NormalWeapons(X86Context&, uint8_t*) { return !(coop::enabled() ? coop::silverWeapons() : game::Opt().silver_weapons); }
+
 // A or Start on any pad, or the left mouse button, on the press
 static bool SkipPressed() {
     static bool held = true;
@@ -6427,11 +6447,8 @@ static bool SkipPressed() {
 }
 
 // film player: +0 the movie
-constexpr uint32_t kFilmName = 0x84;
-constexpr uint32_t kFilmFlags = 0x198;
 constexpr uint32_t kFilmStop = 0x1B9;
-// The film player, one for every film: a film ends on a press unless the film table marks it as menu background,
-// the logos (LO_) and the film after pressing start (02_) as they begin when intros are skipped
+// The film player, one for every film: a film ends on a press unless the film table marks it as menu background
 void SkipVideo(X86Context&, uint8_t*) {
     bool pressed = SkipPressed();
     uint32_t game_object = R32(kGame);
@@ -6439,8 +6456,8 @@ void SkipVideo(X86Context&, uint8_t*) {
     uint32_t film = R32(game_object + kCurrentFilm);
     uint32_t state = R32(player + kFilmState);
     bool background = film < kFilms && G<uint8_t>(kFilmTable + film * kFilmEntry + kFilmBehindMenu);
-    if (pressed) LOGI("film %u: press in state %X, flags %X", film, state, R32(player + kFilmFlags));
     if (background || state < 2 || state > kFilmPlaying) return;
+    constexpr uint32_t kFilmName = 0x84;
     std::string name = ReadCString(player + kFilmName, 8);
     bool intro = name.rfind("LO_", 0) == 0 || name.rfind("02_", 0) == 0;
     uint32_t key=2166136261u;

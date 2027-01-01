@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
@@ -37,7 +38,7 @@ constexpr uint32_t kClipScaleX = kClipMatrix;  // the matrix's a
 constexpr uint32_t kClipScaleY = 0x18;         // its d
 constexpr uint32_t kClipX = 0x1C;
 constexpr uint32_t kClipY = 0x20;
-constexpr uint32_t kClipColours = 0x24;
+constexpr uint32_t kClipColours = 0x24;  // the first its alpha
 constexpr uint32_t kColoursSize = 0x20;
 constexpr uint32_t kClipParent = 0x44;
 constexpr uint32_t kClipData = 0x48;
@@ -53,6 +54,7 @@ constexpr uint32_t kDataFrame = 0x18;
 constexpr uint32_t kDataFlags = 0x1C;
 constexpr uint32_t kDataPlaying = 0x2000000;
 constexpr uint32_t kDataChildren = 0x24;
+constexpr uint32_t kDataTime = 0x30;  // a movie's, the ms since its last frame
 constexpr uint32_t kNoData = 0xBAADF00D;
 
 // a text field's data
@@ -77,6 +79,11 @@ inline bool IsClip(uint32_t value) { return Type(value) >= kFirstClip && Type(va
 inline const char* NameText(uint32_t name) { return static_cast<const char*>(kernel::HostPtr(name + kNameText)); }
 
 inline const char* Name(uint32_t clip) { return NameText(kernel::R32(clip + kClipName)); }
+
+inline bool Playing(uint32_t clip) {
+    if (Type(clip) != kSprite) return false;
+    return kernel::R32(kernel::R32(clip + kClipData) + kDataFlags) & kDataPlaying;
+}
 
 inline int Depth(uint32_t clip) { return int32_t(kernel::R32(clip + kClipDepth) << 15) >> 15; }
 
@@ -110,6 +117,27 @@ inline uint32_t Level(int level) {
     return 0;
 }
 
+// the player's first movie, the one it takes its frame time from (0x11065F)
+inline uint32_t FirstMovie() {
+    uint32_t player = kernel::R32(kPlayer);
+    uint32_t movies = player ? kernel::R32(player + kPlayerMovies) : 0;
+    uint32_t first = movies ? kernel::R32(kernel::R32(movies) + kClipNext) : 0;
+    return Type(first) == kMovie ? first : 0;
+}
+
+// what a clip is an instance of: +4 the movie it came with
+inline uint32_t Character(uint32_t clip) {
+    uint32_t data = kernel::R32(clip + kClipData);
+    return data && data != kNoData ? kernel::R32(data + kDataCharacter) : 0;
+}
+
+constexpr uint32_t kCharacterMovie = 4;
+constexpr uint32_t kCharacterFrameMs = 0x24;
+
+inline uint32_t FrameMs(uint32_t movie) {
+    return kernel::R32(Character(movie) + kCharacterFrameMs);
+}
+
 // a sprite's first child, the rest follow at kClipNext
 inline uint32_t FirstChild(uint32_t clip) {
     if (Type(clip) != kSprite && Type(clip) != kMovie) return 0;
@@ -119,10 +147,24 @@ inline uint32_t FirstChild(uint32_t clip) {
     return head ? kernel::R32(head + kClipNext) : 0;
 }
 
+// a sprite's child at a depth
+inline uint32_t ChildAt(uint32_t clip, int depth) {
+    int left = 256;
+    for (uint32_t child = FirstChild(clip); child && left; child = kernel::R32(child + kClipNext), left--)
+        if (Depth(child) == depth) return child;
+    return 0;
+}
+
+// a sprite's frame, the first 0
+inline int Frame(uint32_t clip) {
+    return Type(clip) == kSprite ? int(kernel::R32(kernel::R32(clip + kClipData) + kDataFrame)) : 0;
+}
+
 // the script: calls into it and its members set from here
 constexpr uint32_t kInterpreter = 0x562C08;
 constexpr uint32_t kSetMember = 0x100DB0;   // eax value or 0 to delete, edx name, ecx 0; (interpreter, object, 1, 0, 1)
 constexpr uint32_t kNewString = 0xF5600;    // cdecl (text): a string value
+constexpr uint32_t kNewInteger = 0xE87B0;   // edi number: an integer value
 constexpr uint32_t kCall = 0x101420;        // eax object path; cdecl (function, result, count, texts...)
 constexpr uint32_t kCallValues = 0x101260;  // the same, its arguments values
 constexpr uint32_t kRunActions = 0x10F180;  // (player): the frame actions waiting, a new clip's stop() among them
@@ -145,6 +187,11 @@ inline uint32_t KeptName(const char* text) {
 }
 
 inline uint32_t Text(const char* text) { return KeptName(text) + 12; }
+
+inline uint32_t Integer(X86Context& ctx, int number) {
+    ctx.edi = uint32_t(number);
+    return kernel::CallGuest(ctx, kNewInteger, {});
+}
 
 inline uint32_t String(X86Context& ctx, const char* text) { return kernel::CallGuest(ctx, kNewString, {Text(text)}); }
 
@@ -176,6 +223,19 @@ inline uint32_t Method(X86Context& ctx, uint32_t object, const char* name) {
         if (uint32_t found = Find(Members(ctx, object), name)) return found;
     }
     return 0;
+}
+
+// a copy of a stock clip beside it, stopped
+inline uint32_t Copy(X86Context& ctx, uint32_t holder, const char* from, const char* name, int depth) {
+    char number[12];
+    std::snprintf(number, sizeof(number), "%d", depth);
+    ctx.eax = Text(from);
+    kernel::CallGuest(ctx, kCall, {Text("duplicateMovieClip"), 0, 2, Text(name), Text(number)});
+    uint32_t clip = Member(ctx, holder, name);
+    if (Type(clip) != kSprite) return 0;
+    uint32_t data = kernel::R32(clip + kClipData);
+    kernel::W32(data + kDataFlags, kernel::R32(data + kDataFlags) & ~kDataPlaying);
+    return clip;
 }
 
 // a clip the page's script takes for one of its button objects, such as like
