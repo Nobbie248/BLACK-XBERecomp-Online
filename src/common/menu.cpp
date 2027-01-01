@@ -30,6 +30,7 @@
 #include "audio/audio.h"
 #include "common/gyro.h"
 #include "common/menu.h"
+#include "common/menu_font.h"
 #include "common/monitor.h"
 #include "common/mouse_keyboard.h"
 #include "common/options.h"
@@ -1034,7 +1035,7 @@ static void DrawSquadChat(ImVec2 screen) {
     if (!coop::seat() || coop::showingScores() || MenuOpen() || screen.x<=0 || screen.y<=0) return;
     auto chat=coop::chatView();
     auto* draw=ImGui::GetForegroundDrawList();
-    auto* font=ImGui::GetFont();
+    auto* font=game::ChatFont();
     float size=std::max(12.f,std::round(screen.y/54.f));
     // Keep menu chat in the left margin, clear of the Flash buttons.
     bool menu=!coop::inMission() || coop::pausePage() || coop::endScreen();

@@ -2,12 +2,18 @@
 
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
+#include <imgui.h>
+#include "app/app.h"
 #include "kernel/kernel.h"
 
 namespace game {
 
 namespace {
+
+ImFont* chatFont = nullptr;
+int menuFontIndex = -1;
 
 // Eurostile, the font of the options menu: its glyphs, then their texture in DXT3
 constexpr char kFile[] = "D:\\Language\\Fonts\\Small.bin";
@@ -107,7 +113,27 @@ app::PictureFont MenuFont() {
                                 .before = int16_t(Texels(glyph.before, texture.width)),
                                 .advance = int16_t(Texels(glyph.advance, texture.width))});
     }
+    // The SDK bakes the picture glyphs into the atlas immediately after
+    // this callback. Register the mixed-case font before that bake.
+    std::lock_guard lock(app::UiLock());
+    auto& atlas = *ImGui::GetIO().Fonts;
+    chatFont = atlas.AddFontDefault();
+    menuFontIndex = atlas.Fonts.Size;
     return font;
+}
+
+void BeginUiFrame() {
+    auto& io = ImGui::GetIO();
+    // Keep the game's picture font as the panel default from frame one.
+    if (menuFontIndex >= 0 && menuFontIndex < io.Fonts->Fonts.Size) {
+        io.FontDefault = io.Fonts->Fonts[menuFontIndex];
+        menuFontIndex = -1;
+    }
+    ImGui::NewFrame();
+}
+
+ImFont* ChatFont() {
+    return chatFont ? chatFont : ImGui::GetFont();
 }
 
 }  // namespace game

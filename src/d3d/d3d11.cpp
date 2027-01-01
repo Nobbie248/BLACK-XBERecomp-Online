@@ -29,6 +29,7 @@
 
 #include "app/app.h"
 #include "common/aspect.h"
+#include "common/menu_font.h"
 #include "common/options.h"
 #include "core/diag.h"
 #include "core/log.h"
@@ -2322,7 +2323,7 @@ void D3D11Backend::RenderUi() {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
-    ImGui::NewFrame();
+    game::BeginUiFrame();
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

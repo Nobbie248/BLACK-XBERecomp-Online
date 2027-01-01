@@ -32,6 +32,7 @@
 
 #include "app/app.h"
 #include "common/aspect.h"
+#include "common/menu_font.h"
 #include "common/options.h"
 #include "core/diag.h"
 #include "core/log.h"
@@ -2911,7 +2912,7 @@ void D3D12Backend::RenderUi() {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
-    ImGui::NewFrame();
+    game::BeginUiFrame();
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
     ID3D12DescriptorHeap* uh[] = {ui_heap_.Get()};
