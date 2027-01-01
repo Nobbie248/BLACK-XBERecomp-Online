@@ -3708,8 +3708,25 @@ static void SwapHands(uint32_t pose,const SlingFrame& pack,float weight) {
         auto v=vec(turned.r[i]);
         std::memcpy(HostPtr(wrist+16*i),&v,12);
     }
-    Vec rest=read(pose+64*20+48)-up*.23f+front*.25f+right*.04f;
-    AimArm(pose,20,(rest-read(pose+64*24+48))*weight,pack.side*(.12f*weight));
+    // Release the fore-end early and keep the free hand beside the hip
+    // through the handoff. Rotate the palm with the relaxed forearm.
+    float relax=weight*(2.f-weight);
+    Vec arm=read(pose+64*22+48)-read(pose+64*20+48);
+    Vec forearm=read(pose+64*24+48)-read(pose+64*22+48);
+    Vec down{0,-1,0};
+    Vec hanging=down*.31f+pack.side*.09f-front*.055f;
+    Vec bent=down*.22f+pack.side*.025f+front*.105f;
+    // Take the arc at a steady angular rate even when aiming high.
+    auto swing=[relax](Vec from,Vec to) {
+        float length=std::sqrt(from.dot(from)*to.dot(to));
+        if(!(length>.001f)) return from;
+        float angle=std::acos(std::clamp(from.dot(to)/length,-1.f,1.f));
+        if(angle<.001f) return from;
+        return from*(std::sin(angle*(1-relax))/std::sqrt(from.dot(from)))+
+               to*(std::sin(angle*relax)/std::sqrt(to.dot(to)));
+    };
+    bend(pose,20,swing(arm,hanging));
+    bend(pose,22,swing(forearm,bent));
 }
 
 static void SquadHands(uint32_t pose,const HandAction& hands) {
@@ -3817,7 +3834,7 @@ X86_FUNC(sub_0017F670) {
     const auto weapon=G<uint8_t>(gun);
     coop::Pose peer{};
     if (!(extra?coop::seatPose(extra,peer):coop::remotePose(peer,0))) return;
-    if (weapon!=0 && weapon!=14 && weapon!=8) {
+    if (weapon!=0 && weapon!=14 && weapon!=8 && weapon!=5) {
         // Match the native ammo lookup at 1CE549. Ammo slot 9 is MAGNUM.
         auto wm=R32(0x2d12d0),pm=R32(0x2d0d64);
         auto table=wm?R32(wm):0,items=pm?R32(pm+0x5844):0;
@@ -3827,7 +3844,7 @@ X86_FUNC(sub_0017F670) {
         if(!def || !ammo || R32(def+0x64)!=R32(ammo+24*9)) return;
     }
     // The native upper-body reload ends well before the first-person clip.
-    // Use this clock for both pistols and the Uzi so the grip returns on the upswing.
+    // Return the support hand on the upswing of the actual reload.
     float grip=std::max(0.f,1.f-3.f*hands.swapWeight());
     if(grip<=0.f) return;
     uint32_t upperState=R32(ac+0x58);
@@ -3851,9 +3868,14 @@ X86_FUNC(sub_0017F670) {
     float a=std::sqrt(upper.dot(upper)), b=std::sqrt(lower.dot(lower));
     // Neutral grip offsets measured in the firing wrist's animated basis.
     // The same socket follows pitch, lean and recoil without a frame of lag.
-    const Vec offset=weapon==8 ? Vec{-.046f,.168f,-.121f} : Vec{-.004f,.0285f,-.082f};
+    const Vec offset=weapon==5 ? Vec{.050f,.291f,-.129f} :
+                     weapon==8 ? Vec{-.046f,.168f,-.121f} : Vec{-.004f,.0285f,-.082f};
     const auto wrist=pose+64*23;
     Vec target=right+read(wrist)*offset.x+read(wrist+16)*offset.y+read(wrist+32)*offset.z;
+    if(weapon==5) {
+        // AK-47 fore-end. Keep the rifle palm orientation, including pitch.
+        return AimArm(pose,20,(target-left)*grip);
+    }
     Vec reach=left+(target-left)*grip-shoulder;
     float distance=std::sqrt(reach.dot(reach));
     if (!(a>.15f && a<.45f && b>.15f && b<.45f && distance>.08f)) return;
