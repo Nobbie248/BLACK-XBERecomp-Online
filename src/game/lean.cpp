@@ -39,6 +39,7 @@ static float Share(float lean) { return lean * (2 - std::fabs(lean)); }
 
 float lean::Speed() { return 1 - (1 - kSpeed) * std::fabs(g_lean) / kMost; }
 
+float lean::Amount() { return Share(g_lean) / Share(kMost); }
 bool lean::Leaning() { return g_lean != 0; }
 
 // The player's input, not run in scripted scenes

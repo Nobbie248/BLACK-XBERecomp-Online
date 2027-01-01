@@ -216,6 +216,9 @@ void Pad(int port, input::Pad& pad) {
         if (command == 'G') pad.analog[6] = 255;
         if (command == 'F') pad.analog[7] = 255;
         if (command == 'W') pad.ly = 24000;
+        if (command == 'V') { pad.ly = 32767; pad.analog[4] = 255; }
+        if (command == 'I' || command == '[' || command == ']') pad.buttons |= 128;
+        input::TestLean((command == 'Q' || command == '[') ? -1 : (command == 'Z' || command == ']') ? 1 : 0);
         if (command >= '1' && command <= '8' && std::getenv("BLACK_TEST_WALK")) {
             // Clockwise from forward, with constant stick magnitude.
             static constexpr short axis[]={0,13000,18400,13000,0,-13000,-18400,-13000};

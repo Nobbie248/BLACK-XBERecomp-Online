@@ -3,6 +3,7 @@
 #include <cmath>
 #include "common/options.h"
 #include "game/coop.h"
+#include "game/gun.h"
 #include "game/layout.h"
 #include "d3d/occlusion.h"
 #include "xdk/hle.h"
@@ -78,6 +79,7 @@ void AmbientOcclusion(X86Context& ctx, uint8_t*) {
         if(G<uint8_t>(player+0x3a1)) pose.trigger|=coop::Crouch;
         float drop=1.45f-(pose.eye[1]-G<float>(player+0xa4));
         if(drop>0 && drop<.6f) pose.trigger|=uint32_t(drop*1000.f+.5f)<<4;
+        coop::Stance{lean::Amount(), sprint::CarryAmount(), sights::Raised()}.write(pose);
         CoopLife(ctx,pose);
         coop::update(pose, &G<float>(R32(kTransforms) + kViewTransform), &G<float>(kProjection));
     }

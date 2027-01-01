@@ -402,6 +402,7 @@ bool TakeMouse(float& dx, float& dy, bool aim) {
     return true;
 }
 
+void TestLean(int direction) { g_lean = direction; }
 int Lean() { return g_lean; }
 
 void Keyboard(Pad& p, bool orbit, bool packOnY) {

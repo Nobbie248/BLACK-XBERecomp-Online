@@ -3484,6 +3484,77 @@ static void LightHitPose(uint32_t pose,const PeerAnimation& hit,const coop::Pose
         }
     }
 }
+// The native soldier aims from low ready. Lift both wrists together,
+// keeping the firing socket orientation and each arm's two segment lengths.
+static void AimArm(uint32_t pose,unsigned shoulder,pistolPose::Vec lift) {
+    using namespace pistolPose;
+    const auto wrist=pose+64*(shoulder+4);
+    const Vec start=read(pose+64*shoulder+48);
+    const Vec upper=read(pose+64*(shoulder+2)+48)-start;
+    const Vec reach=read(wrist+48)-start;
+    const Vec lower=reach-upper, target=reach+lift;
+    const float a=std::sqrt(upper.dot(upper)), b=std::sqrt(lower.dot(lower));
+    const float length=std::sqrt(target.dot(target));
+    if(!(a>.15f && a<.45f && b>.15f && b<.45f && length>.05f)) return;
+    const Vec axis=target*(1.f/length);
+    const Vec side=upper-axis*axis.dot(upper);
+    float sideLen=std::sqrt(side.dot(side));
+    if(!(sideLen>.001f)) return;
+    float d=std::clamp(length,std::abs(a-b)+.001f,a+b-.001f);
+    float along=(a*a-b*b+d*d)/(2*d);
+    Vec elbow=axis*along+side*(std::sqrt(std::max(0.f,a*a-along*along))/sideLen);
+    float orientation[12];
+    std::memcpy(orientation,HostPtr(wrist),sizeof(orientation));
+    bend(pose,shoulder,elbow);
+    bend(pose,shoulder+2,axis*d-elbow);
+    std::memcpy(HostPtr(wrist),orientation,sizeof(orientation));
+}
+
+// Apply on the fresh, actor-local palette before weapon and helmet sockets.
+// +X is left. Keep the feet in the native directional locomotion tree.
+static void SquadStance(uint32_t pose,const coop::Pose& peer) {
+    using namespace pistolPose;
+    auto s=coop::stance(peer);
+    if(peer.trigger&coop::Down) return;
+    if(RemoteReload(peer)) s.aim=s.carry=0;
+    if(s.aim>0) {
+        float up=std::hypot(peer.aim[0],peer.aim[2]);
+        Vec lift=Vec{.085f,.157f*up+.035f*peer.aim[1],.035f*up-.157f*peer.aim[1]}*s.aim;
+        AimArm(pose,19,lift);
+        AimArm(pose,20,lift);
+    }
+    if(!s.lean && !s.carry && !s.aim) return;
+    Vec hip=read(pose+64+48), neck=read(pose+64*15+48);
+    Vec shoulders=(read(pose+64*19+48)+read(pose+64*20+48))*.5f;
+    float roll=.59f*s.lean, tilt=.18f*s.carry;
+    float cr=std::cos(roll),sr=std::sin(roll),ct=std::cos(tilt),st=std::sin(tilt);
+    // Roll the arms around the line of fire. Rolling around horizontal
+    // forward alone would point the muzzle sideways on an incline.
+    Vec aim{0,peer.aim[1],std::hypot(peer.aim[0],peer.aim[2])};
+    aim=aim*(1.f/std::sqrt(aim.dot(aim)));
+    auto rollTorso=[&](Vec v) { return Vec{cr*v.x-sr*v.y,sr*v.x+cr*v.y,v.z}; };
+    auto pitch=[&](Vec v) { return Vec{v.x,ct*v.y-st*v.z,st*v.y+ct*v.z}; };
+    Vec center=pitch(shoulders-hip);
+    for(int j:{5,8,11,14,15,16,17,18,19,20,21,22,23,24}) {
+        float angle=j>=19?.32f*s.carry:(j==18?.16f*s.aim:0.f);
+        float c=std::cos(angle),sn=std::sin(angle);
+        for(int row=0;row<4;row++) {
+            auto at=pose+64*j+16*row;
+            Vec pivot=row==3?(j==18?neck:shoulders):Vec{};
+            Vec v=read(at)-pivot;
+            v=pivot+Vec{v.x,c*v.y-sn*v.z,sn*v.y+c*v.z};
+            if(row==3) v=v-hip;
+            v=pitch(v);
+            if(j>=19 && s.lean) {
+                Vec origin=row==3?center:Vec{};
+                v=v-origin;
+                v=rollTorso(origin)+v*cr+aim.cross(v)*sr+aim*(aim.dot(v)*(1.f-cr));
+            } else v=rollTorso(v);
+            if(row==3) v=v+hip;
+            std::memcpy(HostPtr(at),&v,12);
+        }
+    }
+}
 // 16DA0 computes the weapon socket from the active bone palette via
 // 96760. Install the shared palette before attachments are evaluated.
 X86_EXTERN_FUNC(__imp__sub_00016DA0);
@@ -3534,9 +3605,11 @@ X86_FUNC(sub_00016DA0) {
             auto& hit=animations[ActorSeat(actor)];
             auto state=R32(ac+0x54);
             coop::Pose peer{};
-            if(hit.recoil!=LifeClock::time_point{} && state && G<uint16_t>(state+0x5e)==25 &&
-               R32(state+0x50) && (extra?coop::seatPose(extra,peer):coop::remotePose(peer,0)))
-                LightHitPose(R32(state+0x50),hit,peer);
+            if(state && G<uint16_t>(state+0x5e)==25 && R32(state+0x50) &&
+               (extra?coop::seatPose(extra,peer):coop::soldierPose(peer))) {
+                SquadStance(R32(state+0x50),peer);
+                if(hit.recoil!=LifeClock::time_point{}) LightHitPose(R32(state+0x50),hit,peer);
+            }
         }
     }
     __imp__sub_00016DA0(ctx,base);
@@ -5870,13 +5943,15 @@ static void ReplayRounds(X86Context ctx, uint32_t actor, const coop::Pose& peer,
     }
 }
 static void PlaceSoldier(uint32_t actor,const coop::Pose& other) {
+    auto body=other;
+    coop::shiftLean(body,-1);
     float length=std::hypot(other.aim[0],other.aim[2]);
     if (length<.01f) return;
     float x=other.aim[0]/length,z=other.aim[2]/length;
     float right[]={z,0,-x}, forward[]={x,0,z}, up[]={-x*other.aim[1],length,-z*other.aim[1]};
     for (uint32_t i=0; i<3; ++i) {
         auto put=[&](uint32_t at,float value){G<float>(actor+at+4*i)=value;};
-        float feet=other.eye[i]-(i==1?coop::eyeHeight(other):0);
+        float feet=body.eye[i]-(i==1?coop::eyeHeight(other):0);
         for (uint32_t offset:{0xA0u,0x190u,0x210u,0x220u,0x230u}) put(offset,feet);
         put(0x20,feet+(i==1?1.15f:0));
         put(0x100,other.eye[i]);

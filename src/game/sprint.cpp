@@ -161,6 +161,7 @@ static void Carry(bool carried) {
     g_lowered = carried ? 0.0f : 1.0f;
 }
 
+float sprint::CarryAmount() { return Low(); }
 bool sprint::Carrying() { return Low() > 0; }
 
 static uint32_t WeaponId() {

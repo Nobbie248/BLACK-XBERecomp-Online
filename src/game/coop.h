@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <cmath>
+#include <algorithm>
 #include <string>
 #include <functional>
 #include <chrono>
@@ -141,8 +143,38 @@ inline unsigned respawnRounds(unsigned loaded,unsigned reserve,unsigned capacity
     return amount<limit ? amount : limit;
 }
 constexpr unsigned Down=2, Safe=4, Crouch=8;
-// High bits carry the actual eye drop in millimetres through stance transitions.
-inline float eyeHeight(const Pose& p) { return 1.45f-.001f*float(p.trigger>>4); }
+// Above the four event flags: 10 bits eye drop (mm), 8 signed lean,
+// 5 sprint carry and 5 aim. Keep the size of every relayed pose unchanged.
+inline unsigned eyeDrop(const Pose& p) { return (p.trigger>>4)&1023u; }
+inline float eyeHeight(const Pose& p) { return 1.45f-.001f*float(eyeDrop(p)); }
+struct Stance {
+    float lean,carry,aim;
+    void write(Pose& p) const {
+        auto bits=[](float x,int limit) {
+            return unsigned(std::lround(std::clamp(x,-1.f,1.f)*limit));
+        };
+        p.trigger=(p.trigger&0x3fffu) | ((bits(lean,127)&255u)<<14) |
+                  (bits(std::max(0.f,carry),31)<<22) | (bits(std::max(0.f,aim),31)<<27);
+    }
+    Stance toward(Stance b,float t) const {
+        return {lean+(b.lean-lean)*t,carry+(b.carry-carry)*t,aim+(b.aim-aim)*t};
+    }
+};
+inline Stance stance(const Pose& p) {
+    int side=int((p.trigger>>14)&255u);
+    return {(side>127?side-256:side)/127.f,((p.trigger>>22)&31u)/31.f,(p.trigger>>27)/31.f};
+}
+// Invert the horizontal part of LeanView. Moving the camera around a
+// corner must not drag the feet or look like a strafing step.
+inline void shiftLean(Pose& p,float sign) {
+    float share=stance(p).lean*.75f;
+    if (!share) return;
+    float len=std::hypot(p.aim[0],p.aim[2]);
+    if (!(len>.001f)) return;
+    float d=sign*.508f*share*std::cos(.27925268f*share)/len;
+    p.eye[0]-=p.aim[2]*d;
+    p.eye[2]+=p.aim[0]*d;
+}
 bool inMission();
 struct Score { uint32_t kills,deaths,ping,respawnsUsed; };
 struct Board { Score seats[4]; unsigned mask; };

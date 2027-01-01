@@ -134,7 +134,7 @@ static bool valid(const Pose &p) {
             return false;
     for (float x : p.aim)
         n += x * x;
-    return n > .8f && n < 1.2f && (p.trigger>>4)<=600;
+    return n > .8f && n < 1.2f && eyeDrop(p)<=600 && stance(p).lean>=-1.f;
 }
 static bool project(const float *eye, const float *v, const float *p, Marker &m) {
     float a[4] = {eye[0], eye[1], eye[2], 1}, b[4] = {}, c[4] = {};
@@ -2090,6 +2090,7 @@ static Marker markers[4]{};
 struct SoldierMotion {
     Pose filtered{}, shown{};
     float filteredDrop=0,shownDrop=0;
+    Stance filteredStance{},shownStance{};
     float velocity[3]{};
     Clock::time_point last{};
     // Play movement on the sender's timeline. Clock origins can differ and
@@ -2098,7 +2099,13 @@ struct SoldierMotion {
     Sample history[8]{};
     unsigned count=0;
     float behind=0;
-    void advance(const Pose& raw,Clock::time_point now,uint32_t stamp=0) {
+    void advance(Pose raw,Clock::time_point now,uint32_t stamp=0) {
+        shiftLean(raw,-1);
+        shiftLean(shown,-1);
+        advanceBody(raw,now,stamp);
+        shiftLean(shown,1);
+    }
+    void advanceBody(const Pose& raw,Clock::time_point now,uint32_t stamp) {
         float elapsed=std::chrono::duration<float>(now-last).count();
         Pose input=raw;
         if(!stamp || !valid(raw) || elapsed<=0 || elapsed>.15f) count=0;
@@ -2133,6 +2140,9 @@ struct SoldierMotion {
             auto& a=history[i];
             auto& b=history[std::min(i+1,count-1)];
             float t=i+1==count?0.f:std::clamp((float(stamp-a.stamp)-behind)/float(b.stamp-a.stamp),0.f,1.f);
+            stance(a.pose).toward(stance(b.pose),t).write(input);
+            float drop=float(eyeDrop(a.pose))*(1-t)+float(eyeDrop(b.pose))*t;
+            input.trigger=(input.trigger&~0x3ff0u)|(uint32_t(drop+.5f)<<4);
             float n=0;
             for(int j=0;j<3;j++){
                 input.eye[j]=a.pose.eye[j]+t*(b.pose.eye[j]-a.pose.eye[j]);
@@ -2153,7 +2163,8 @@ struct SoldierMotion {
         if(!valid(input) || !valid(shown) || dt<=0 || dt>.15f || distance2>1.f ||
            ((input.trigger^shown.trigger)&Down)) {
             filtered=shown=input;
-            filteredDrop=shownDrop=float(input.trigger>>4);
+            filteredDrop=shownDrop=float(eyeDrop(input));
+            filteredStance=shownStance=stance(input);
             for(auto& v:velocity) v=0;
             return;
         }
@@ -2161,9 +2172,12 @@ struct SoldierMotion {
         float blend=1.f-std::exp(-dt/.045f);
         auto old=shown;
         shown=input; // Never delay weapon events, reloads or life state.
-        filteredDrop+=alpha*(float(input.trigger>>4)-filteredDrop);
+        filteredDrop+=alpha*(float(eyeDrop(input))-filteredDrop);
         shownDrop+=alpha*(filteredDrop-shownDrop);
         shown.trigger=(shown.trigger&15u)|(uint32_t(shownDrop+.5f)<<4);
+        filteredStance=filteredStance.toward(stance(input),alpha);
+        shownStance=shownStance.toward(filteredStance,alpha);
+        shownStance.write(shown);
         float norm=0;
         for(int j=0;j<3;j++) {
             filtered.eye[j]+=alpha*(input.eye[j]-filtered.eye[j]);

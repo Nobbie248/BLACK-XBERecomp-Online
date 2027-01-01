@@ -1961,6 +1961,32 @@ int main(int argc, char **argv) {
             assert(!valid(view.shown));
         }
         puts("PASS motion jitter, stop, teleport and disconnect at 30/60/120 Hz");
+        for (bool buffered:{false,true}) {
+            SoldierMotion view;
+            Pose p=sample;
+            p.aim[0]=.6f; p.aim[2]=.8f;
+            auto t=Clock::now();
+            for(unsigned i=0;i<160;i++) {
+                float lean=std::clamp((float(i)-40)/18.f,-1.f,1.f);
+                if(i>100) lean=0;
+                Pose packet=p;
+                packet.trigger=Safe|Crouch|1u|(480u<<4);
+                Stance{lean,0,1}.write(packet);
+                assert(valid(packet) && eyeDrop(packet)==480 && (packet.trigger&15)==13);
+                assert(std::abs(stance(packet).lean-lean)<.004f && stance(packet).aim==1);
+                shiftLean(packet,1);
+                view.advance(packet,t+=std::chrono::milliseconds(16),buffered?1000+16*i:0);
+                assert(std::hypot(view.velocity[0],view.velocity[2])<.01f);
+                Pose root=view.shown;
+                shiftLean(root,-1);
+                assert(std::abs(root.eye[0]-p.eye[0])<.001f && std::abs(root.eye[2]-p.eye[2])<.001f);
+            }
+            Stance{0,1,0}.write(p);
+            assert(stance(p).carry==1 && stance(p).aim==0 && valid(p));
+            p.trigger|=601u<<4;
+            assert(!valid(p));
+        }
+        puts("PASS lean keeps feet still with live and buffered poses, ADS and sprint preserve status bits");
         for(int hz:{30,60,120}){
             SoldierMotion original,buffered;
             Pose p=sample;
