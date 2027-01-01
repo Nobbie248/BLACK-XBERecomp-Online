@@ -281,6 +281,7 @@ struct Service {
     static void EOS_CALL expiring(const EOS_Connect_AuthExpirationCallbackInfo* info){
         static_cast<Service*>(info->ClientData)->renew=true;
     }
+    bool runtimeMissing=false;
     std::jthread worker;
     void submit(Task next,unsigned map=0,unsigned count=0){
         nearby.clear();scan={};
@@ -289,6 +290,11 @@ struct Service {
         for(auto& c:channels)c={};
         view={};view.busy=task.kind!=Task::Idle;
         view.message=task.kind==Task::Browse?"SEARCHING":task.kind==Task::Host?"CREATING GAME":"JOINING";
+        if(view.busy && runtimeMissing){
+            view.busy=false;
+            view.message="EOS REPAIR FAILED";
+            return;
+        }
         if(view.busy && !worker.joinable()) worker=std::jthread([this](std::stop_token st){run(st);});
     }
     void pump();
@@ -829,6 +835,7 @@ void Service::run(std::stop_token stop){
     if(initialized==ok)EOS_Shutdown();
 }
 } // namespace
+void runtimeFailed(){service.runtimeMissing=true;}
 Directory directory(){
     std::lock_guard lock(service.mutex);
     auto result=service.view;
@@ -941,6 +948,7 @@ int receive(unsigned seat,void* data,unsigned size){
 
 #else
 namespace online {
+void runtimeFailed(){}
 bool active(){return false;}
 unsigned memberMask(){return 0;}
 Directory directory(){Directory d;d.message="EOS NOT CONFIGURED";return d;}

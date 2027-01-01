@@ -33,6 +33,8 @@ def verify(archive, manifest, version, exe=None):
         raise ValueError("Standalone BLACK.exe differs from signed update")
     with zipfile.ZipFile(io.BytesIO(archive)) as z:
         names = z.namelist()
+        if not 0 < z.getinfo('BLACK.exe').file_size <= 64 * 1024 * 1024:
+            raise ValueError('EXE exceeds the in-game updater limit')
         if 'update.bin' in names:
             if names[:2] != ['update.bin', 'BLACK.exe'] or z.read('update.bin') != manifest:
                 raise ValueError("Invalid embedded manifest")
@@ -62,6 +64,9 @@ def verify(archive, manifest, version, exe=None):
             library = z.read('compiler/BLACK.lib')
             if not library.startswith(b'!<arch>\n') or library not in z.read('BLACK.exe'):
                 raise ValueError("Embedded import library differs from compiler/BLACK.lib")
+        eos = 'EOSSDK-Win64-Shipping.dll'
+        if version >= 13 and eos in checks and z.read(eos) not in z.read('BLACK.exe'):
+            raise ValueError('Signed EXE is missing its matching EOS runtime')
         for name, expected in checks.items():
             with z.open(name) as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:

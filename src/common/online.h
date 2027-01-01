@@ -1,6 +1,8 @@
 #pragma once
 #include <string>
 namespace online {
+// Set before the first online request if the matching SDK could not be installed.
+void runtimeFailed();
 bool configured();
 void start(bool host,unsigned seat);
 void stop();

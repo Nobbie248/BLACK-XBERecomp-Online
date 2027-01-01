@@ -33,7 +33,7 @@ def verify_tools(out):
             raise ValueError(f'Unverified compiler {name}. Check the SDK build and LLVM version.')
 
 
-def verify_imports(exe, library):
+def verify_resource(exe, name, reference):
     # Read RCDATA as data only. Never run the game during packaging.
     api = ctypes.WinDLL('kernel32', use_last_error=True)
     ptr, text, dword = ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32
@@ -50,13 +50,17 @@ def verify_imports(exe, library):
     if not module:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        resource = api.FindResourceW(module, 'BLACK_IMPORTS', 10)
+        resource = api.FindResourceW(module, name, 10)
         size = api.SizeofResource(module, resource) if resource else 0
         data = api.LockResource(api.LoadResource(module, resource)) if size else None
-        if not data or ctypes.string_at(data, size) != library.read_bytes():
-            raise ValueError('Missing or stale embedded BLACK.lib. Build both release passes.')
+        if not data or ctypes.string_at(data, size) != reference.read_bytes():
+            raise ValueError(f'Missing or stale embedded {reference.name}. Build both release passes.')
     finally:
         api.FreeLibrary(module)
+
+
+def verify_imports(exe, library):
+    verify_resource(exe, 'BLACK_IMPORTS', library)
 
 
 def package(out, d3d, crt, dest):
@@ -103,6 +107,7 @@ def package(out, d3d, crt, dest):
                         "$s=Get-AuthenticodeSignature -LiteralPath '" + str(lib.resolve()).replace("'", "''") +
                         "'; if($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch '^CN=Epic Games Inc\\.,'){exit 1}"],
                        check=True, env={k: v for k, v in os.environ.items() if k.upper() != 'PSMODULEPATH'})
+        verify_resource(out/'BLACK.exe', 'BLACK_EOS_DLL', lib)
         files[src.name] = lib
     checksum = ''.join(f'{digest(path)}  {name}\n' for name, path in sorted(files.items()))
     temp = dest.with_suffix('.zip.tmp')

@@ -12,6 +12,7 @@
 #include <xinput.h>
 #include <bcrypt.h>
 #include <shlobj.h>
+#include "common/online.h"
 #include "compiler_hashes.h"
 #include "build_info.h"
 
@@ -168,6 +169,36 @@ std::string FileDigest(const fs::path& file) {
     for (auto b : digest) { result += hex[b >> 4]; result += hex[b & 15]; }
     return result;
 }
+
+#ifdef BLACK_EOS_RUNTIME
+// The SDK is delay-loaded. Check it under the existing startup mutex before
+// the server browser can make an EOS call. Never write over a live DLL.
+bool EnsureOnlineRuntime() {
+    const auto target = ExeDir() / L"EOSSDK-Win64-Shipping.dll";
+    if (FileDigest(target) == BLACK_EOS_SHA256) return true;
+
+    HRSRC res = FindResourceW(nullptr, L"BLACK_EOS_DLL", RT_RCDATA);
+    DWORD size = res ? SizeofResource(nullptr, res) : 0;
+    auto data = size ? LockResource(LoadResource(nullptr, res)) : nullptr;
+    if (!data) return false;
+
+    // Stage beside the destination so replacement is atomic on this volume.
+    auto temp = target;
+    temp += L".update-" + std::to_wstring(GetCurrentProcessId());
+    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(file, data, size, &written, nullptr) && written == size && FlushFileBuffers(file);
+    if (!CloseHandle(file)) ok = false;
+    if (!ok || FileDigest(temp) != BLACK_EOS_SHA256 ||
+        !MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temp.c_str());
+        return false;
+    }
+    LOGR("Server: restored EOS runtime from the release.");
+    return true;
+}
+#endif
 
 fs::path Receipt(const Image& image) {
     wchar_t local[MAX_PATH];
@@ -876,6 +907,12 @@ bool PrepareGameCode(const GameFiles& game) {
     std::wstring mutex_name = std::wstring(kGame.name) + L"-GameCode";
     HANDLE lock = CreateMutexW(nullptr, FALSE, mutex_name.c_str());
     WaitForSingleObject(lock, INFINITE);
+#ifdef BLACK_EOS_RUNTIME
+    if (!EnsureOnlineRuntime()) {
+        LOGR("Server: EOS repair failed. Close other copies of BLACK and check write access to the game folder.");
+        online::runtimeFailed();
+    }
+#endif
     std::vector<Image> images = Images();
     std::vector<Target> stale = StaleTargets(game, images);
     for (const Target& target : stale) LOGR("Game code: building %ls.dll", target.image->exe.c_str());
