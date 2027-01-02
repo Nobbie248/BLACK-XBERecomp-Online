@@ -4,6 +4,10 @@ g++ -std=c++17 -Isrc "-I$sdk/runtime" tests/peer_audio.cpp src/sound/mixer.cpp -
 if($LASTEXITCODE){throw "audio compile failed"}
 & ./out/peer_audio.exe
 if($LASTEXITCODE){throw "audio test failed"}
+g++ -std=c++20 -Isrc "-I$sdk/runtime" tests/coop_controls.cpp -o out/coop_controls.exe -luser32 -static
+if($LASTEXITCODE){throw "co-op controls compile failed"}
+& ./out/coop_controls.exe
+if($LASTEXITCODE){throw "co-op controls test failed"}
 g++ -std=c++17 tests/loopback.cpp -o out/loopback.exe -lws2_32 -static
 if($LASTEXITCODE){throw "compile failed"}
 & ./out/loopback.exe unit test
