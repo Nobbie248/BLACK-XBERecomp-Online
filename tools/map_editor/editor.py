@@ -1,0 +1,895 @@
+"""Standalone local desktop editor. No guest code or live process required."""
+import sys, os, json, math, time, hashlib
+from pathlib import Path
+sys.path.insert(0,str(Path(os.environ['LOCALAPPDATA'])/'BlackCoopBuild/EditorLib'))
+from PySide6.QtCore import Qt,QTimer,Signal,QPoint
+from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QLabel,QVBoxLayout,QHBoxLayout,
+    QComboBox,QPushButton,QListWidget,QFileDialog,QMessageBox,QDoubleSpinBox,QCheckBox,
+    QLineEdit,QAbstractItemView,QListWidgetItem)
+from PySide6.QtGui import QSurfaceFormat,QCursor,QKeySequence,QShortcut,QPainter,QColor,QPen
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from OpenGL import GL as gl
+from scene import *
+import gameplay as gp
+from PySide6.QtWidgets import QDockWidget,QTreeWidget,QTreeWidgetItem
+
+K=Qt.Key
+L,M,R=Qt.LeftButton,Qt.MiddleButton,Qt.RightButton
+def norm(v):return v/max(np.linalg.norm(v),1e-9)
+def rotation(axis,angle):
+    x,y,z=norm(axis)
+    cross=np.array([[0,-z,y],[z,0,-x],[-y,x,0]])
+    return np.eye(3)+math.sin(angle)*cross+(1-math.cos(angle))*(cross@cross)
+def button(label,fn):
+    b=QPushButton(label)
+    b.clicked.connect(lambda checked=False:fn())
+    return b
+
+class Overlay(QWidget):
+    def __init__(self,view):
+        super().__init__(view)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_NoSystemBackground)
+        self.setStyleSheet("background:transparent")
+    def paintEvent(self,event):
+        self.parent().draw_overlay(self)
+
+class View(QOpenGLWidget):
+    changed=Signal()
+    def __init__(self):
+        super().__init__()
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setMouseTracking(True)
+        self.overlay=Overlay(self)
+        self.parts=[];self.selected=set();self.layers={'Structure','Props','Glass','Campaign'};self.category=''
+        self.undo=[];self.redo=[];self.keys=set();self.fly=False;self.drag=None
+        from lighting import Preview
+        self.preview=Preview()
+        self.mode='';self.axis=None;self.speed=6.;self.dist=6.;self.wire=False;self.wire_objects=set()
+        self.pos=np.array([4.23,52.60,1.15]);self.yaw=.96;self.pitch=-.18
+        self.timer=QTimer(self);self.timer.timeout.connect(self.advance)
+        self.gizmo=[]
+    def basis(self):
+        c,s=math.cos(self.yaw),math.sin(self.yaw)
+        f=np.array([s*math.cos(self.pitch),c*math.cos(self.pitch),math.sin(self.pitch)])
+        r=np.array([c,-s,0])
+        return f,r,np.cross(r,f)
+    def set_parts(self,parts):
+        self.wire_objects.clear()
+        self.parts=parts;self.selected.clear();self.undo.clear();self.redo.clear()
+        self.mode='';self.axis=None;self.flyoff();self.build()
+    def build(self):
+        items=[(i,a) for i,a in enumerate(self.parts) if a.kind in self.layers and not a.hidden and (a.kind!='Campaign' or not self.category or a.category==self.category)]
+        self.preview.dirty=True
+        self.spans={}
+        self.markers={i for i,a in items if hasattr(a,'category')}
+        count=sum(len(a.faces) for i,a in items)
+        self.xyz=np.empty((count,3,3),'f')
+        self.ids=np.empty(count,'i')
+        self.base=np.empty((count,3),'f')
+        j=0
+        for i,a in items:
+            sl=slice(j,j+len(a.faces));j=sl.stop
+            self.spans[i]=sl
+            self.ids[sl]=i
+            self.xyz[sl]=a.vertices()[a.faces]
+            self.base[sl]=gp.color(a) if hasattr(a,'category') else {'Structure':(.62,.67,.74),'Glass':(.55,.83,.97),'Props':(.45,.75,.81),'Collision':(.52,.87,.56)}[a.kind]
+        self.shade()
+        self.update()
+    def shade(self):
+        n=np.cross(self.xyz[:,1]-self.xyz[:,0],self.xyz[:,2]-self.xyz[:,0])
+        n/=np.maximum(np.linalg.norm(n,axis=1,keepdims=True),1e-7)
+        light=.42+.49*np.abs(n@np.array([.37,-.46,.81],dtype='f'))+.08*np.abs(n[:,2])
+        colors=self.base.copy()
+        for i in self.selected:
+            if i in self.spans:colors[self.spans[i]]=[1,.56,.14]
+        self.colors=np.repeat(colors*light[:,None],3,axis=0).astype('f')
+    def select(self,ids):
+        self.selected=set(ids);self.shade();self.changed.emit();self.update()
+    def paintGL(self):
+        gl.glClearColor(.099,.12,.15,1);gl.glClear(gl.GL_COLOR_BUFFER_BIT|gl.GL_DEPTH_BUFFER_BIT)
+        if not self.parts:return
+        gl.glEnable(gl.GL_DEPTH_TEST);gl.glDisable(gl.GL_CULL_FACE)
+        gl.glMatrixMode(gl.GL_PROJECTION);gl.glLoadIdentity()
+        h=.025*math.tan(math.radians(33));w=h*self.width()/max(1,self.height())
+        gl.glFrustum(-w,w,-h,h,.025,4000.)
+        gl.glMatrixMode(gl.GL_MODELVIEW)
+        f,r,u=self.basis()
+        v=np.eye(4);v[:3,:3]=[r,u,-f];v[:3,3]=-v[:3,:3]@self.pos
+        gl.glLoadMatrixf(np.ascontiguousarray(v.T,'f'))
+        gl.glEnableClientState(gl.GL_VERTEX_ARRAY);gl.glEnableClientState(gl.GL_COLOR_ARRAY)
+        gl.glVertexPointer(3,gl.GL_FLOAT,0,self.xyz)
+        gl.glColorPointer(3,gl.GL_FLOAT,0,self.colors)
+        if self.wire:pass
+        elif not self.preview.mode and 'Glass' not in self.layers and not self.markers and not self.wire_objects:
+            gl.glDrawArrays(gl.GL_TRIANGLES,0,len(self.xyz)*3)
+        else:self.preview.draw(self)
+        gl.glDisableClientState(gl.GL_COLOR_ARRAY)
+        gl.glPolygonMode(gl.GL_FRONT_AND_BACK,gl.GL_LINE)
+        gl.glEnable(gl.GL_POLYGON_OFFSET_LINE);gl.glPolygonOffset(-1,-1)
+        if self.wire:
+            gl.glEnable(gl.GL_BLEND)
+            gl.glBlendFunc(gl.GL_SRC_ALPHA,gl.GL_ONE_MINUS_SRC_ALPHA)
+            gl.glDepthMask(False)
+            gl.glEnable(gl.GL_FOG)
+            gl.glFogi(gl.GL_FOG_MODE,gl.GL_EXP)
+            gl.glFogf(gl.GL_FOG_DENSITY,.075)
+            gl.glFogfv(gl.GL_FOG_COLOR,[.099,.12,.15,1.])
+            gl.glColor4f(.52,.75,.88,.28)
+            gl.glDrawArrays(gl.GL_TRIANGLES,0,len(self.xyz)*3)
+            gl.glDisable(gl.GL_FOG);gl.glDepthMask(True);gl.glDisable(gl.GL_BLEND)
+        else:
+            gl.glColor3f(.42,.78,.91)
+            for i in self.wire_objects.intersection(self.spans):
+                sl=self.spans[i]
+                gl.glDrawArrays(gl.GL_TRIANGLES,sl.start*3,(sl.stop-sl.start)*3)
+        for i in self.markers:
+            a=self.parts[i]
+            if np.linalg.norm(a.center()-self.pos)<.9:continue
+            sl=self.spans[i]
+            gl.glColor3f(*gp.color(a))
+            gl.glDrawArrays(gl.GL_TRIANGLES,sl.start*3,(sl.stop-sl.start)*3)
+            if hasattr(a,'bounds') and (i in self.selected or self.category=='Trigger'):
+                corners=np.array([[a.bounds[(j>>k)&1,k] for k in range(3)] for j in range(8)])
+                corners=corners@a.transform[:3,:3].T+a.center()
+                gl.glBegin(gl.GL_LINES)
+                for j in range(8):
+                    for bit in (1,2,4):
+                        if not j&bit:
+                            gl.glVertex3fv(corners[j]);gl.glVertex3fv(corners[j|bit])
+                gl.glEnd()
+        gl.glColor3f(1,.72,.25)
+        for i in self.selected:
+            if i in self.spans:
+                sl=self.spans[i];gl.glDrawArrays(gl.GL_TRIANGLES,sl.start*3,(sl.stop-sl.start)*3)
+        gl.glDisable(gl.GL_POLYGON_OFFSET_LINE);gl.glPolygonMode(gl.GL_FRONT_AND_BACK,gl.GL_FILL)
+        gl.glDisableClientState(gl.GL_VERTEX_ARRAY);gl.glDisable(gl.GL_DEPTH_TEST)
+        self.overlay.update()
+    def resizeEvent(self,e):
+        self.overlay.setGeometry(self.rect())
+        super().resizeEvent(e)
+    def draw_overlay(self,widget):
+        f,r,u=self.basis()
+        p=QPainter(widget);p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QColor('#e9f0f7'))
+        text='Fly   •   WASD   Q/E   Shift fast   Enter finish' if self.fly else 'Perspective   /   '+str(len(self.selected))+' selected'
+        if self.mode:text={'G':'Move','R':'Rotate','S':'Scale'}[self.mode]+'   /   '+('XYZ'[self.axis] if self.axis is not None else 'Free')+'    Enter apply    Esc cancel'
+        p.fillRect(12,12,330 if self.mode or self.fly else 182,28,QColor(22,26,34,223));p.drawText(24,31,text)
+        self.gizmo=[]
+        if self.selected and not self.fly:
+            c=self.pivot()-self.pos; depth=f@c
+            if depth>.03:
+                sc=self.height()/(2*math.tan(math.radians(33))*depth)
+                origin=QPoint(int(self.width()/2+sc*(c@r)),int(self.height()/2-sc*(c@u)))
+                for i,color in enumerate(['#ff656e','#81d568','#56a6ff']):
+                    end=origin+QPoint(round(78*r[i]),round(-78*u[i]))
+                    self.gizmo.append(end)
+                    p.setPen(QPen(QColor(color),3));p.drawLine(origin,end)
+                    p.setBrush(QColor(color));p.drawEllipse(end,10,10)
+                    p.setPen(QColor('#111522'));p.drawText(end+QPoint(-4,4),'XYZ'[i])
+        for first,last in self.routes:
+            a,b=self.parts[first],self.parts[last]
+            if a.hidden or b.hidden:continue
+            line=[]
+            for obj in (a,b):
+                c=obj.center()+[0,0,.25]-self.pos
+                if c@f<.2:break
+                sc=self.height()/(2*math.tan(math.radians(33))*(c@f))
+                line.append(QPoint(int(self.width()/2+sc*(c@r)),int(self.height()/2-sc*(c@u))))
+            if len(line)==2:
+                p.setPen(QPen(QColor('#ffca65'),2,Qt.DashLine))
+                p.drawLine(*line)
+                p.setBrush(QColor('#ffca65'));p.drawEllipse(line[1],4,4)
+        occupied=[]
+        self.labels=[]
+        for i in sorted(self.markers,key=lambda i:(i not in self.selected,np.linalg.norm(self.parts[i].center()-self.pos))):
+            a=self.parts[i]
+            if not hasattr(a,'category'):continue
+            c=a.center()-self.pos
+            z=c@f
+            if z<=.05 or (z>45 and i not in self.selected):continue
+            sc=self.height()/(2*math.tan(math.radians(33))*z)
+            x=int(self.width()/2+sc*(c@r));y=int(self.height()/2-sc*(c@u)-.55*sc)
+            if not (0<x<self.width() and 0<y<self.height()):continue
+            if any(abs(x-X)<120 and abs(y-Y)<23 for X,Y in occupied):continue
+            occupied.append((x,y))
+            label=a.label.rsplit(' ',1)[0] if a.kind=='Campaign' else a.label
+            size=p.fontMetrics().horizontalAdvance(label)+12
+            self.labels.append((x,y,size,i))
+            p.fillRect(x-size//2,y-18,size,21,QColor(12,18,23,218))
+            p.setPen(QColor.fromRgbF(*gp.color(a)));p.drawText(x-size//2+6,y-3,label)
+        p.end()
+    def pivot(self):return np.mean([self.parts[i].center() for i in self.selected],axis=0)
+    def frame(self):
+        if not self.selected:return
+        pivot=self.pivot()
+        self.dist=max(1.,max(np.linalg.norm(self.parts[i].vertices()-pivot,axis=1).max() for i in self.selected)*2.6)
+        self.pos=self.pivot()-self.basis()[0]*self.dist;self.update()
+    def pick(self,p,geometry=False):
+        if not geometry:
+            for x,y,size,i in getattr(self,'labels',[]):
+                if i in self.markers and abs(p.x()-x)<size/2 and y-18<=p.y()<=y+3:return i
+        f,r,u=self.basis()
+        ray=norm(f+((2*p.x()-self.width())*r+(self.height()-2*p.y())*u)*math.tan(math.radians(33))/self.height())
+        a,b,c=self.xyz.transpose(1,0,2)
+        # Two-sided ray intersection. Test the triangles, not their pivots.
+        e=b-a;g=c-a;h=np.cross(ray,g)
+        dot=lambda x,y:np.einsum('ij,ij->i',x,y)
+        det=dot(e,h);offset=self.pos-a;q=np.cross(offset,e)
+        with np.errstate(divide='ignore',invalid='ignore'):
+            x=dot(offset,h)/det;y=(q@ray)/det;t=dot(g,q)/det
+            valid=(np.abs(det)>1e-8)&(x>=0)&(y>=0)&(x+y<=1)&(t>.025)
+        for i in self.markers:
+            if geometry or np.linalg.norm(self.parts[i].center()-self.pos)<.9:valid[self.spans[i]]=False
+        if self.wire and not geometry:
+            # Only an edge should stop the ray in global wireframe.
+            hits=np.flatnonzero(valid)
+            if len(hits):
+                q=self.xyz[hits]-self.pos
+                depth=q@f
+                scale=self.height()/(2*math.tan(math.radians(33))*np.maximum(depth,.025))
+                screen=np.stack([(q@r)*scale+self.width()/2-p.x(),
+                                 -(q@u)*scale+self.height()/2-p.y()],axis=2)
+                edges=np.roll(screen,-1,axis=1)-screen
+                frac=np.clip(-(edges*screen).sum(2)/np.maximum((edges*edges).sum(2),1e-9),0,1)
+                valid[hits]=np.min(np.linalg.norm(screen+frac[:,:,None]*edges,axis=2),axis=1)<=4
+        else:
+            for i in self.wire_objects.intersection(self.spans):valid[self.spans[i]]=False
+        if not valid.any():return None
+        j=np.where(valid,t,np.inf).argmin()
+        self.dist=float(t[j])
+        return int(self.ids[j])
+    def insert(self,objects,delta=None):
+        if self.fly or self.mode or not objects:return
+        import copy,uuid
+        self.selected=set()
+        for obj in objects:
+            if obj.kind in ("Campaign","Versus") and obj.kind not in self.layers:continue
+            a=copy.copy(obj)
+            a.name='Copy '+uuid.uuid4().hex[:12]
+            a.transform=obj.transform.copy()
+            if delta is not None:a.transform[:3,3]+=delta
+            self.selected.add(len(self.parts))
+            if hasattr(a,'material') and a.unit!=self.preview.path:
+                from scene import textures
+                original=textures(a.unit.read_bytes())
+                dest=textures(self.preview.raw)
+                names={v:k for k,v in original.items()}
+                a.material=tuple(dest.get(names.get(t)) for t in a.material)
+                a.override=dest.get(names.get(getattr(a,"override",None)))
+                a.unit=self.preview.path
+            self.parts.append(a)
+        if not self.selected:return
+        self.build();self.select(self.selected);self.setFocus()
+        old={i:(self.parts[i].transform.copy(),2) for i in self.selected}
+        self.record(old)
+    def copy_selected(self):
+        import copy
+        if self.selected:
+            self.clip=[copy.copy(self.parts[i]) for i in sorted(self.selected)]
+            for a in self.clip:a.transform=a.transform.copy()
+    def paste(self):
+        items=getattr(self,'clip',[])
+        if items and all(a.kind in self.layers for a in items):
+            self.insert(items,self.pos+self.basis()[0]*min(6,max(1,self.dist))-
+                        np.mean([a.center() for a in items],axis=0))
+    def duplicate(self):
+        self.insert([self.parts[i] for i in sorted(self.selected)])
+    def delete_selected(self):
+        if self.mode or self.fly or not self.selected:return
+        old=self.state()
+        for i in self.selected:self.parts[i].hidden=2
+        self.record(old);self.build();self.select([])
+    def state(self):
+        return {i:(self.parts[i].transform.copy(),self.parts[i].hidden) for i in self.selected}
+    def restore(self,states):
+        for i,(m,h) in states.items():self.parts[i].transform=m.copy();self.parts[i].hidden=h
+        self.build();self.select(i for i in states if i in self.spans)
+    def record(self,old):
+        self.undo.append((old,self.state()));self.redo.clear();self.changed.emit()
+    def history(self,redo=False):
+        if self.mode:return
+        src,dst=(self.redo,self.undo) if redo else (self.undo,self.redo)
+        if not src:return
+        pair=src.pop();dst.append(pair);self.restore(pair[int(redo)])
+    def begin(self,mode,p,axis=None):
+        if not self.selected:return
+        self.mode=mode;self.axis=axis;self.anchor=p;self.old=self.state();self.center=self.pivot()
+        self.update()
+    def finish(self,cancel=False):
+        if not self.mode:return
+        self.mode='';self.drag=None
+        if cancel:self.restore(self.old)
+        else:self.record(self.old)
+        self.update()
+    def move(self,p,mods):
+        dx,dy=p.x()-self.anchor.x(),self.anchor.y()-p.y()
+        if mods&Qt.ShiftModifier:dx*=.1;dy*=.1
+        f,r,u=self.basis();delta=np.zeros(3);rot=np.eye(3)
+        axis=np.eye(3)[self.axis] if self.axis is not None else None
+        if self.mode=='G':
+            scale=max(.2,f@(self.center-self.pos))*2*math.tan(math.radians(33))/self.height()
+            delta=(dx*r+dy*u)*scale
+            if axis is not None:
+                length=(r@axis)**2+(u@axis)**2
+                delta=axis*((delta@axis)/length if length>.025 else dy*scale)
+            if mods&Qt.ControlModifier:delta=np.round(delta,1)
+        elif self.mode=='R':
+            angle=(dx+dy)*.012
+            if mods&Qt.ControlModifier:angle=round(angle/(math.pi/12))*math.pi/12
+            rot=rotation(axis if axis is not None else f,angle)
+        else:
+            factor=math.exp(np.clip((dx+dy)*.005,-4,4))
+            rot=np.eye(3)*factor if axis is None else np.eye(3)+(factor-1)*np.outer(axis,axis)
+        for i,(m,h) in self.old.items():
+            a=self.parts[i];a.transform[:3,:3]=rot@m[:3,:3]
+            a.transform[:3,3]=self.center+rot@(a.origin+m[:3,3]-self.center)+delta-a.origin
+            self.xyz[self.spans[i]]=a.vertices()[a.faces]
+        self.shade();self.update()
+    def flyoff(self):
+        self.fly=False;self.keys.clear();self.timer.stop();self.unsetCursor();self.update()
+    def advance(self):
+        now=time.monotonic();dt=min(now-self.last,.08);self.last=now
+        f,r,u=self.basis()
+        vel=np.zeros(3)
+        for ch,d in zip('WASDQE',[f,-r,-f,r,np.array([0,0,-1]),np.array([0,0,1])]):
+            if ord(ch) in self.keys:vel+=d
+        self.pos+=vel*self.speed*dt*(4 if K.Key_Shift in self.keys else 1)
+        self.update()
+    def mousePressEvent(self,e):
+        self.setFocus()
+        p=e.position().toPoint()
+        if self.fly:
+            if e.button()==R:self.pos,self.yaw,self.pitch=self.startcam
+            self.flyoff();return
+        if self.mode:self.finish(e.button()==R);return
+        if e.button()==M:self.drag='pan' if e.modifiers()&Qt.ShiftModifier else 'orbit';self.prev=p;return
+        if e.button()!=L:return
+        for i,pt in enumerate(self.gizmo):
+            if (pt-p).manhattanLength()<15:self.begin('G',p,i);self.drag='gizmo';return
+        idx=self.pick(p)
+        if idx is None:self.select([])
+        else:self.select(self.selected^{idx} if e.modifiers()&Qt.ShiftModifier else {idx})
+    def mouseReleaseEvent(self,e):
+        if self.drag=='gizmo':self.finish()
+        self.drag=None
+    def mouseMoveEvent(self,e):
+        p=e.position().toPoint()
+        if self.mode:self.move(p,e.modifiers());return
+        if self.fly:
+            center=self.rect().center();q=p-center
+            if q.isNull():return
+            QCursor.setPos(self.mapToGlobal(center))
+        elif self.drag:
+            q=p-self.prev;self.prev=p
+        else:return
+        f,r,u=self.basis()
+        if self.drag=='pan':self.pos+=(-q.x()*r+q.y()*u)*self.dist*.002
+        else:
+            target=self.pos+f*self.dist
+            self.yaw+=q.x()*.004*(1 if self.fly else -1)
+            self.pitch=np.clip(self.pitch-q.y()*.004*(1 if self.fly else -1),-1.56,1.56)
+            if not self.fly:self.pos=target-self.basis()[0]*self.dist
+        self.update()
+    def wheelEvent(self,e):
+        ratio=1.22**(e.angleDelta().y()/120)
+        if self.fly:self.speed=np.clip(self.speed*ratio,.1,150.)
+        else:
+            new=np.clip(self.dist/ratio,.05,3000.)
+            self.pos+=self.basis()[0]*(self.dist-new);self.dist=new
+        self.update()
+    def focusOutEvent(self,e):
+        self.flyoff();self.finish(True);self.drag=None
+    def keyReleaseEvent(self,e):
+        if not e.isAutoRepeat():self.keys.discard(e.key())
+    def wire_toggle(self,scope):
+        if self.mode or self.fly:return
+        if scope=='scene':self.wire=not self.wire
+        elif scope=='reset':
+            self.wire=False;self.wire_objects.clear()
+        else:
+            targets=self.selected-self.markers
+            if not targets:return
+            if targets<=self.wire_objects:self.wire_objects-=targets
+            else:self.wire_objects.update(targets)
+        self.preview.dirty=True
+        self.changed.emit();self.update();self.setFocus()
+    def keyPressEvent(self,e):
+        key=e.key();mods=e.modifiers()
+        if self.fly:
+            if key==K.Key_Escape:self.pos,self.yaw,self.pitch=self.startcam
+            if key in (K.Key_Escape,K.Key_Return,K.Key_Space):self.flyoff()
+            else:self.keys.add(key)
+            return
+        if self.mode:
+            if key in (K.Key_Return,K.Key_Enter,K.Key_Escape):self.finish(key==K.Key_Escape)
+            if key in (88,89,90):
+                self.axis=key-88;self.move(self.mapFromGlobal(QCursor.pos()),mods)
+            return
+        if key in (K.Key_AsciiTilde,K.Key_QuoteLeft) or (key==K.Key_F and mods&Qt.ShiftModifier):
+            self.startcam=self.pos.copy(),self.yaw,self.pitch
+            self.fly=True;self.setCursor(Qt.BlankCursor);QCursor.setPos(self.mapToGlobal(self.rect().center()))
+            self.last=time.monotonic();self.timer.start(12)
+        elif key in (71,82,83) and not mods&Qt.ControlModifier:self.begin(chr(key),self.mapFromGlobal(QCursor.pos()))
+        elif key in (K.Key_Period,K.Key_F):self.frame()
+        elif key==K.Key_Z and mods&Qt.ControlModifier:self.history(bool(mods&Qt.ShiftModifier))
+        elif key==K.Key_Z:
+            if not e.isAutoRepeat():self.wire_toggle('reset' if mods&Qt.AltModifier else 'selection' if mods&Qt.ShiftModifier else 'scene')
+        elif key==K.Key_C and mods&Qt.ControlModifier:self.copy_selected()
+        elif key==K.Key_V and mods&Qt.ControlModifier:self.paste()
+        elif key==K.Key_D and mods&Qt.ShiftModifier:self.duplicate()
+        elif key in (K.Key_Delete,K.Key_X):self.delete_selected()
+        elif key==K.Key_H:
+            if mods&Qt.AltModifier:
+                self.selected={i for i,a in enumerate(self.parts) if a.hidden==1 and a.kind in self.layers}
+                old=self.state()
+                for i in self.selected:self.parts[i].hidden=False
+            else:
+                old=self.state()
+                for i in self.selected:self.parts[i].hidden=True
+            self.record(old);self.build();self.select([])
+        elif key==K.Key_Escape:self.select([])
+        else:super().keyPressEvent(e)
+class Editor(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.resize(1500,900)
+        self.file=None;self.clean='';self.source=None
+        self.graph={}
+        self.view=View()
+        self.view.routes=[]
+        self.dock=QDockWidget('Script links',self)
+        self.tree=QTreeWidget()
+        self.tree.setHeaderLabels(['Reference order  /  double-click to frame'])
+        self.tree.setMinimumWidth(355)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0,self.tree.header().ResizeMode.ResizeToContents)
+        self.tree.itemDoubleClicked.connect(self.jump_link)
+        self.dock.setWidget(self.tree)
+        self.addDockWidget(Qt.LeftDockWidgetArea,self.dock)
+        self.dock.hide()
+        main=QWidget();self.setCentralWidget(main)
+        base=QVBoxLayout(main);base.setSpacing(0);base.setContentsMargins(0,0,0,0)
+        top=QHBoxLayout();top.setContentsMargins(14,9,14,9)
+        base.addLayout(top)
+        logo=QLabel("BLACK   /   MAP EDITOR");logo.setObjectName("brand");top.addWidget(logo)
+        self.level=QComboBox();self.level.addItems(MISSIONS.values());self.level.setMinimumWidth(138)
+        self.unit=QComboBox()
+        self.play=QComboBox();self.play.addItems(['Campaign','Versus'])
+        top.addWidget(self.play)
+        self.play.currentIndexChanged.connect(self.switch_mode)
+        top.addSpacing(18);top.addWidget(self.level);top.addWidget(self.unit)
+        self.level.currentIndexChanged.connect(self.units);self.units()
+        top.addWidget(button('Load area',self.load_area));top.addStretch()
+        top.addWidget(button('Open…',self.open_file));top.addWidget(button('Save as…',lambda:self.save(True)))
+        save=button('Save   Ctrl+S',self.save);save.setObjectName('accent');top.addWidget(save)
+        top.addWidget(button('Export OBJ',self.export))
+        top.addWidget(button('Unit copy...',self.unit_export))
+        bar=QHBoxLayout();bar.setContentsMargins(14,0,14,7);base.addLayout(bar)
+        self.group=QComboBox();self.group.addItems(['All campaign markers',*gp.CATEGORIES,'Hide markers'])
+        self.group.currentIndexChanged.connect(self.switch_mode)
+        bar.addWidget(self.group)
+        self.inspect=button('Script links',lambda:self.dock.setVisible(not self.dock.isVisible()))
+        bar.addWidget(self.inspect)
+        self.spawn=QComboBox();self.spawn.addItems(gp.TOOLS)
+        self.weapon=QComboBox();self.weapon.addItems([f'Weapon {i}' for i in range(1,18)])
+        self.spawn.currentTextChanged.connect(lambda name:self.weapon.setVisible(name=='Weapon'))
+        self.place=button('Add at centre',self.add_marker)
+        self.output=button('Export Versus layout',self.export_layout)
+        for tool in (self.spawn,self.weapon,self.place,self.output):
+            tool.hide();bar.addWidget(tool)
+        self.summary=QLabel();bar.addWidget(self.summary);bar.addStretch()
+        center=QHBoxLayout();center.setSpacing(0);base.addLayout(center,1)
+        center.addWidget(self.view,1)
+        panel=QWidget();panel.setFixedWidth(280);panel.setObjectName('panel');center.addWidget(panel)
+        col=QVBoxLayout(panel);col.setContentsMargins(14,14,14,14);col.setSpacing(9)
+        def section(label):
+            w=QLabel(label);w.setObjectName('section');col.addWidget(w)
+        section('VIEWPORT')
+        modes=QComboBox();modes.addItems(['Solid','Textures','Original lighting','Rebaked lighting'])
+        col.addWidget(modes)
+        def display(i):
+            self.view.preview.mode=i
+            self.view.update();self.view.setFocus()
+        modes.currentIndexChanged.connect(display)
+        modes.setCurrentIndex(1)
+        def bake():
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                count=self.view.preview.bake(self.view)
+                self.bake_changed=True
+                modes.setCurrentIndex(3)
+                self.status.setText(f'   Preview baked from {count:,} original lightmap samples   /   Approximate vertex lighting')
+                self.view.update()
+            except Exception as ex:QMessageBox.warning(self,'Cannot bake',str(ex))
+            finally:QApplication.restoreOverrideCursor()
+        col.addWidget(button('Rebake scene   /   Preview',bake))
+        self.materials=QComboBox()
+        self.materials.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.materials.activated.connect(self.set_material)
+        col.addWidget(self.materials)
+        self.match=QCheckBox('Apply to matching props in area')
+        col.addWidget(self.match)
+        layers=QHBoxLayout();col.addLayout(layers)
+        for name in ['Structure','Props','Glass','Collision']:
+            c=QCheckBox('Walls' if name=='Structure' else name);c.setChecked(name in self.view.layers)
+            c.toggled.connect(lambda on,k=name:self.toggle(k,on));layers.addWidget(c)
+        tools=QHBoxLayout();col.addLayout(tools)
+        self.scene_wire=QCheckBox('Wireframe  Z')
+        self.scene_wire.clicked.connect(lambda:self.view.wire_toggle('scene'))
+        tools.addWidget(self.scene_wire)
+        wires=QHBoxLayout();col.addLayout(wires)
+        self.obj_wire=button('Wire selected   Shift+Z',lambda:self.view.wire_toggle('selection'))
+        wires.addWidget(self.obj_wire)
+        wires.addWidget(button('Reset  Alt+Z',lambda:self.view.wire_toggle('reset')))
+        tools.addWidget(button('Frame   F',self.view.frame));tools.addWidget(button('Fly',self.fly))
+        col.addWidget(button('Object library    /    All missions',self.library))
+        ops=QHBoxLayout();col.addLayout(ops)
+        ops.addWidget(button('Duplicate  Shift+D',self.view.duplicate))
+        ops.addWidget(button('Delete  X',self.view.delete_selected))
+        section('SCENE')
+        self.filter=QLineEdit();self.filter.setPlaceholderText("Filter objects…");col.addWidget(self.filter)
+        self.filter.textChanged.connect(self.refresh)
+        self.list=QListWidget();self.list.setUniformItemSizes(True)
+        self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.list.itemSelectionChanged.connect(self.from_list)
+        self.list.itemDoubleClicked.connect(lambda item:self.view.frame());col.addWidget(self.list,1)
+        self.info=QLabel();self.info.setWordWrap(True);col.addWidget(self.info)
+        section('TRANSFORM   /   WORLD SPACE')
+        self.xyz=[]
+        for i,axis in enumerate("XYZ"):
+            row=QHBoxLayout();col.addLayout(row)
+            label=QLabel(axis);label.setStyleSheet("font-weight:700;color:"+['#ff7777','#91dd76','#69b5ff'][i]);row.addWidget(label)
+            spin=QDoubleSpinBox();spin.setRange(-10000,10000);spin.setSingleStep(.1);spin.setDecimals(3);spin.setSuffix(' m')
+            spin.editingFinished.connect(lambda j=i:self.apply_coord(j))
+            self.xyz.append(spin);row.addWidget(spin,1)
+        actions=QHBoxLayout();col.addLayout(actions)
+        actions.addWidget(button('Undo',self.view.history));actions.addWidget(button('Redo',lambda:self.view.history(True)))
+        section('NAVIGATION')
+        help=QLabel("MMB   Orbit      Shift + MMB   Pan\nShift + ~   Fly      WASD   Move\nQ / E   Down / up      Wheel   Speed\n\nG   Move     R   Rotate     S   Scale\nX / Y / Z   Lock axis     Ctrl   Snap\nLMB   Apply     Esc   Cancel")
+        help.setStyleSheet("color:#b8c4d2;line-height:140%");col.addWidget(help)
+        self.status=QLabel();self.status.setObjectName("status");base.addWidget(self.status)
+        self.view.changed.connect(self.selection)
+        QShortcut(QKeySequence.Save,self,activated=self.save)
+        QShortcut(QKeySequence.Open,self,activated=self.open_file)
+        QShortcut(QKeySequence.SaveAs,self,activated=lambda:self.save(True))
+        self.load_area()
+    def fly(self):
+        self.view.setFocus()
+        from PySide6.QtGui import QKeyEvent
+        self.view.keyPressEvent(QKeyEvent(QKeyEvent.KeyPress,K.Key_QuoteLeft,Qt.ShiftModifier))
+    def switch_mode(self,*args):
+        v=self.view
+        if v.mode:v.finish(True)
+        versus=self.play.currentIndex()==1
+        self.group.setVisible(not versus);self.inspect.setVisible(not versus)
+        if versus:self.dock.hide()
+        for tool in (self.spawn,self.place,self.output):tool.setVisible(versus)
+        self.weapon.setVisible(versus and self.spawn.currentText()=='Weapon')
+        v.layers.difference_update(['Campaign','Versus'])
+        v.category=''
+        if versus:v.layers.add('Versus')
+        elif self.group.currentText()!='Hide markers':
+            v.layers.add('Campaign')
+            if self.group.currentIndex():v.category=self.group.currentText()
+        if self.source:
+            v.build();v.select([]);v.setFocus()
+    def add_marker(self):
+        v=self.view
+        if v.mode or v.fly:return
+        category=self.spawn.currentText()
+        label=self.weapon.currentText() if category=='Weapon' else category
+        hit=v.pick(v.rect().center(),True)
+        pos=v.pos+v.basis()[0]*(v.dist if hit is not None and v.dist<150 else 4)
+        v.insert([gp.marker(label,pos,'Versus',category,np.degrees(-v.yaw))])
+    def export_layout(self):
+        v=self.view
+        items=gp.layout(v)
+        kinds={a['kind'] for a in items}
+        required={'DM':['DM spawn'],'TDM':['Red team spawn','Blue team spawn'],
+                  'CTF':['Red team spawn','Blue team spawn','Red flag','Blue flag','Red capture zone','Blue capture zone']}
+        ready=[key for key,names in required.items() if set(names)<=kinds]
+        if not ready:
+            QMessageBox.warning(self,'Missing spawns','Add a DM spawn or a spawn for each team.');return
+        name=QFileDialog.getSaveFileName(self,'Save Versus layout',str(MAPS/'Arena.versus.json'),'JSON (*.json)')[0]
+        if name:
+            changes=json.loads(self.snapshot())
+            scenery={a.name:changes[a.name] for a in v.parts if a.name in changes and not hasattr(a,'category')}
+            data=dict(version=1,scenery=scenery,unit=self.source.relative_to(LEVELS).as_posix(),source=self.digest,
+                      coordinates='editor Z up, metres',modes=ready,campaign=False,placements=items)
+            try:Path(name).write_text(json.dumps(data,indent=2))
+            except OSError as ex:QMessageBox.warning(self,'Export failed',str(ex))
+    def set_material(self,index):
+        v=self.view
+        if v.mode or v.fly:return
+        targets=set(v.selected)
+        if self.match.isChecked():
+            keys={v.parts[i].resource_id for i in targets if hasattr(v.parts[i],'resource_id')}
+            targets.update(i for i,a in enumerate(v.parts) if getattr(a,'resource_id',None) in keys)
+        for i in targets:
+            a=v.parts[i]
+            if hasattr(a,'uv'):
+                a.override=self.materials.itemData(index)
+        v.preview.dirty=True;v.update();v.setFocus()
+    def toggle(self,name,on):
+        v=self.view
+        if on:v.layers.add(name)
+        else:v.layers.discard(name)
+        v.build();v.select(v.selected.intersection(v.spans));self.refresh();v.setFocus()
+    def units(self):
+        self.unit.clear()
+        folder=LEVELS/f"level_{list(MISSIONS)[self.level.currentIndex()]:02}"
+        for path in sorted(folder.glob('Unit_*.bin')):self.unit.addItem(path.stem.replace('_',' '),str(path))
+    def load_area(self):
+        if self.source and not self.confirm():return
+        self.load(Path(self.unit.currentData()))
+    def load(self,path,data=None,project=None):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            digest=hashlib.sha256(path.read_bytes()).hexdigest()
+            if data and digest!=data['source']:raise ValueError('Different base area or game version')
+            graph={}
+            parts=read(path)+list(gp.campaign(path,graph))
+            if not parts:raise ValueError("No meshes found")
+            by_name={a.name:a for a in parts}
+            if data:
+                for name,t in data['edits'].items():
+                    mat=np.asarray(t['matrix'],float)
+                    if mat.shape!=(4,4) or not np.isfinite(mat).all() or np.max(np.abs(mat))>10000:raise ValueError('Invalid transform')
+                    if name.startswith('Copy '):
+                        points=np.asarray(t['points'],float)
+                        faces=np.asarray(t['faces'],dtype=np.int32)
+                        if (t['kind'] not in ('Props','Structure','Collision','Glass','Campaign','Versus') or points.ndim!=2 or
+                            points.shape[1]!=3 or faces.ndim!=2 or faces.shape[1]!=3 or
+                            not np.isfinite(points).all() or faces.min()<0 or faces.max()>=len(points)):
+                            raise ValueError('Invalid copy')
+                        a=Part(name,t['kind'],points@BASIS,faces)
+                        if 'resource_id' in t:a.resource_id=t['resource_id']
+                        if 'category' in t:
+                            a.category=t['category'];a.label=t['label'];a.origin=np.array(t['origin'],float)
+                        if 'material' in t:
+                            a.material=tuple(t['material'])
+                            a.uv=np.asarray(t['uv'],dtype='f')
+                            if a.uv.shape!=(len(points),4):raise ValueError('Invalid texture coordinates')
+                        parts.append(a);by_name[name]=a
+                    by_name[name].override=t.get('override')
+                    by_name[name].transform=mat;by_name[name].hidden=int(t['hidden'])
+            for a in parts:
+                if hasattr(a,'material'):a.unit=path
+            self.play.setCurrentIndex(int(bool(data and data.get('versus'))))
+            self.graph=graph
+            self.bykey={a.key:i for i,a in enumerate(parts) if hasattr(a,'key')}
+            v=self.view;v.preview.reset(path);v.set_parts(parts)
+            self.materials.clear()
+            self.materials.addItem('Texture  /  Automatic',None)
+            for label,t in sorted(textures(v.preview.raw).items()):self.materials.addItem(label,t)
+            if data and data.get('rebake'):
+                v.preview.bake(v)
+            self.file=project;self.source=path;self.digest=digest
+            self.level.setCurrentIndex(list(MISSIONS).index(int(path.parent.name[-2:])))
+            self.unit.setCurrentIndex(self.unit.findData(str(path)))
+            if path.parent.name=='level_00':
+                v.pos=np.array([4.228,52.602,1.17]);v.yaw=.95;v.pitch=-.24;v.dist=3.6
+            else:
+                lo,hi=(v.xyz.min(axis=(0,1)),v.xyz.max(axis=(0,1))) if len(v.xyz) else (np.zeros(3),np.ones(3))
+                v.pitch=-.68;v.yaw=-.3;v.dist=max(7,np.linalg.norm(hi-lo)*.75)
+                v.pos=(lo+hi)*.5-v.basis()[0]*v.dist
+            if data:
+                pos,yaw,pitch,dist=data['camera']
+                if len(pos)==3 and np.isfinite([*pos,yaw,pitch,dist]).all():
+                    v.pos=np.array(pos,float);v.yaw=yaw;v.pitch=pitch;v.dist=dist
+            self.filter.clear();self.refresh();self.saved_mode=self.play.currentIndex();self.bake_changed=False;self.clean=self.snapshot();self.selection();v.setFocus()
+        except Exception as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self,'Cannot open map',str(ex));return
+        QApplication.restoreOverrideCursor()
+    def library(self):
+        if self.view.mode or self.view.fly:return
+        from library_ui import Library
+        if not hasattr(self,'browser'):self.browser=Library(self)
+        self.browser.exec()
+        self.view.setFocus()
+    def refresh(self):
+        v=self.view;name=self.filter.text().lower()
+        self.list.blockSignals(True);self.list.clear();self.items={};self.last_spans=v.spans
+        for i in sorted(v.spans,key=lambda i:0 if hasattr(v.parts[i],'category') else 1 if v.parts[i].kind=='Props' else 2):
+            a=v.parts[i]
+            label=getattr(a,'label',a.name)
+            if name not in label.lower():continue
+            item=QListWidgetItem(label)
+            if hasattr(a,'category'):
+                item.setForeground(QColor.fromRgbF(*gp.color(a)))
+                item.setToolTip('Linked script IDs  '+', '.join(f'{x:016X}' for x in getattr(a,'refs',[])))
+            item.setData(Qt.UserRole,i)
+            self.list.addItem(item);self.items[i]=item
+        count=sum(hasattr(v.parts[i],'category') for i in v.spans)
+        self.summary.setText(f'{count} markers    /    Double-click to frame    /    R then Z to turn')
+        self.list.blockSignals(False);self.selection()
+    def from_list(self):
+        self.view.select([it.data(Qt.UserRole) for it in self.list.selectedItems()])
+        self.view.setFocus()
+    def jump_link(self,item,column):
+        key=item.data(0,Qt.UserRole)
+        if key in self.bykey:
+            self.group.setCurrentIndex(0)
+            self.view.select([self.bykey[key]])
+            self.view.frame()
+            self.view.dist=max(4,self.view.dist)
+            self.view.pos=self.view.pivot()-self.view.basis()[0]*self.view.dist
+            self.view.setFocus()
+    def script_tree(self,target):
+        self.tree.clear()
+        v=self.view;v.routes=[]
+        key=getattr(target,'key',None)
+        if key not in self.graph:
+            QTreeWidgetItem(self.tree,['Select a campaign marker to trace it'])
+            return
+        root=QTreeWidgetItem(self.tree,[f'{self.graph[key][0]}   {key&0xffffffff:08X}'])
+        root.setExpanded(True)
+        for direction,title in [(1,'References'),(2,'Referenced by')]:
+            branch=QTreeWidgetItem(root,[title])
+            branch.setExpanded(True)
+            expanded=set()
+            def visit(parent,k,depth,anchor):
+                if depth>12 or k in expanded:return
+                expanded.add(k)
+                for number,x in enumerate(self.graph[k][direction],1):
+                    label=self.graph[x][0]
+                    idx=self.bykey.get(x)
+                    if idx is not None:
+                        label=v.parts[idx].label.rsplit(' ',1)[0]
+                        if anchor!=idx:v.routes.append((anchor,idx) if direction==1 else (idx,anchor))
+                    item=QTreeWidgetItem(parent,[f'{number}. {label}   {x&0xffffffff:08X}'])
+                    item.setData(0,Qt.UserRole,x)
+                    item.setToolTip(0,f'{x:016X}')
+                    if idx is not None:item.setForeground(0,QColor.fromRgbF(*gp.color(v.parts[idx])))
+                    if idx is None or (direction==1 and v.parts[idx].category=='Actor start') or (direction==2 and v.parts[idx].category=='Actor start'):
+                        visit(item,x,depth+1,idx if idx is not None else anchor)
+                    if depth<2:item.setExpanded(True)
+            visit(branch,key,0,self.bykey[key])
+    def selection(self):
+        v=self.view
+        self.scene_wire.setChecked(v.wire)
+        targets=v.selected-v.markers
+        self.obj_wire.setEnabled(bool(targets))
+        self.obj_wire.setText(('Fill selected' if targets and targets<=v.wire_objects else 'Wire selected')+'   Shift+Z')
+        if not self.source:return
+        v=self.view
+        if self.last_spans is not v.spans:
+            self.refresh();return
+        self.list.blockSignals(True);self.list.clearSelection()
+        for i in v.selected:
+            if i in self.items:self.items[i].setSelected(True)
+        if len(v.selected)==1:
+            i=next(iter(v.selected))
+            if i in self.items:self.list.scrollToItem(self.items[i])
+            self.info.setText(getattr(v.parts[i],'label',None) or v.parts[i].name+'    /    '+str(len(v.parts[i].faces))+' faces')
+        else:self.info.setText(f"{len(v.selected)} selected")
+        self.list.blockSignals(False)
+        target=v.parts[next(iter(v.selected))] if v.selected else None
+        self.script_tree(target)
+        self.materials.setEnabled(hasattr(target,'uv'))
+        self.materials.setCurrentIndex(max(0,self.materials.findData(getattr(target,'override',None))))
+        pos=v.pivot() if v.selected else (0,0,0)
+        for i,w in enumerate(self.xyz):
+            w.setEnabled(bool(v.selected));w.setValue(float(pos[i]))
+        name=self.file.stem if self.file else 'Untitled'
+        self.setWindowTitle(f"{name}   •   BLACK Map Editor")
+        self.status.setText(f"   {MISSIONS[int(self.source.parent.name[-2:])]}    /    {self.source.stem}      •      {len(v.spans):,} objects      •      {len(v.xyz):,} triangles      •      {name}     |     Local project")
+    def apply_coord(self,j):
+        v=self.view
+        if not v.selected:return
+        diff=self.xyz[j].value()-v.pivot()[j]
+        if abs(diff)<.00051:return
+        old=v.state()
+        for i in v.selected:v.parts[i].transform[j,3]+=diff
+        v.build();v.record(old)
+    def snapshot(self):
+        edits={}
+        for a in self.view.parts:
+            added=a.name.startswith('Copy ')
+            if added and a.hidden==2:continue
+            if not added and not a.hidden and not getattr(a,"override",None) and np.array_equal(a.transform,IDENTITY):continue
+            entry=dict(matrix=a.transform.tolist(),hidden=a.hidden)
+            if added:entry.update(kind=a.kind,points=a.points.tolist(),faces=a.faces.tolist())
+            if added and hasattr(a,'resource_id'):entry['resource_id']=a.resource_id
+            if added and hasattr(a,'category'):entry.update(category=a.category,label=a.label,origin=a.origin.tolist())
+            if added and hasattr(a,'material'):entry.update(material=a.material,uv=a.uv.tolist())
+            if getattr(a,"override",None):entry["override"]=a.override
+            edits[a.name]=entry
+        return json.dumps(edits)
+    def confirm(self):
+        if self.play.currentIndex()==getattr(self,'saved_mode',0) and self.snapshot()==self.clean and not getattr(self,'bake_changed',False):return True
+        b=QMessageBox.StandardButton
+        answer=QMessageBox.question(self,'Unsaved map','Save your changes before leaving?',b.Save|b.Discard|b.Cancel,b.Save)
+        return answer==b.Discard or (answer==b.Save and self.save())
+    def closeEvent(self,e):
+        if not self.confirm():e.ignore()
+    def save(self,copy=False):
+        if self.view.mode:return False
+        path=self.file
+        if not path or copy:
+            name=QFileDialog.getSaveFileName(self,'Save map variant',str(MAPS/'Untitled.blackscene'),'BLACK scene (*.blackscene)')[0]
+            if not name:return False
+            path=Path(name).with_suffix('.blackscene')
+        v=self.view
+        raw=self.snapshot()
+        data=dict(version=1,versus=bool(self.play.currentIndex()),unit=str(self.source.relative_to(LEVELS).as_posix()),source=self.digest,
+                  camera=[v.pos.tolist(),v.yaw,v.pitch,v.dist],edits=json.loads(raw),rebake=bool(v.preview.baked))
+        try:
+            tmp=path.with_suffix('.blackscene.tmp');tmp.write_text(json.dumps(data,indent=2));tmp.replace(path)
+        except OSError as e:QMessageBox.warning(self,'Save failed',str(e));return False
+        self.file=path;self.saved_mode=self.play.currentIndex();self.bake_changed=False;self.clean=raw;self.selection();return True
+    def open_file(self):
+        if not self.confirm():return
+        name=QFileDialog.getOpenFileName(self,'Open map variant',str(MAPS),'BLACK scene (*.blackscene)')[0]
+        if not name:return
+        try:
+            data=json.loads(Path(name).read_text())
+            # assets can be a junction. Keep the same path spelling as the
+            # area selector and save(), and only accept known unit names.
+            units={p.relative_to(LEVELS).as_posix():p for p in LEVELS.glob('level_*/Unit_*.bin')}
+            path=units.get(data['unit'])
+            if data['version']!=1:raise ValueError('Unsupported project version')
+            if path is None:raise ValueError('Project area is missing from the installed levels')
+        except Exception as e:QMessageBox.warning(self,'Open failed',str(e));return
+        self.load(path,data,Path(name))
+    def unit_export(self):
+        if self.view.mode:return
+        if QMessageBox.question(self,'Experimental unit copy',
+                'Export prop placements and visible geometry? Static collision, culling and lighting will remain at their original positions. This file is for offline tests only.')!=QMessageBox.Yes:return
+        folder=QFileDialog.getExistingDirectory(self,'Select an empty output folder',str(MAPS))
+        if not folder:return
+        dest=Path(folder)/self.source.name
+        try:
+            if dest.resolve().is_relative_to(LEVELS.resolve()):raise ValueError('Choose a folder outside the game levels.')
+            if hashlib.sha256(self.source.read_bytes()).hexdigest()!=self.digest:raise ValueError('Source file changed')
+            data=unit_copy(self.source,self.view.parts)
+            with dest.open('xb') as f:f.write(data)
+            self.status.setText('   Experimental unit written to '+str(dest))
+        except (OSError,ValueError) as ex:QMessageBox.warning(self,'Unit export failed',str(ex))
+    def export(self):
+        name=QFileDialog.getSaveFileName(self,'Export visible layers',str(MAPS/'layout.obj'),'Wavefront OBJ (*.obj)')[0]
+        if not name:return
+        try:
+            with Path(name).with_suffix('.obj').open('w') as f:
+                j=1
+                for i in self.view.spans:
+                    a=self.view.parts[i]
+                    if hasattr(a,'category'):continue
+                    f.write('o '+a.name.replace(' ','_')+'\n')
+                    np.savetxt(f,a.vertices(),fmt='v %.7g %.7g %.7g')
+                    np.savetxt(f,a.faces+j,fmt='f %d %d %d')
+                    j+=len(a.points)
+            self.status.setText('   Visible layers exported to '+name)
+        except OSError as e:QMessageBox.warning(self,'Export failed',str(e))
+
+IDENTITY=np.eye(4)
+def start():
+    fmt=QSurfaceFormat();fmt.setVersion(2,1);fmt.setDepthBufferSize(24)
+    QSurfaceFormat.setDefaultFormat(fmt)
+    app=QApplication(sys.argv);app.setStyle("Fusion")
+    app.setStyleSheet("""
+    QWidget{background:#191d24;color:#d9e2ed;font:10pt 'Segoe UI'}
+    QWidget#panel{background:#21262f}
+    #panel QLabel,#panel QCheckBox{background:transparent}
+    QLabel#brand{font:bold 11pt 'Segoe UI';color:#ffbe67}
+    QLabel#section{font:bold 9pt 'Segoe UI';color:#90a2bc;padding-top:6px}
+    QLabel#status{background:#12161b;color:#99afc5;padding:6px}
+    QComboBox,QPushButton,QDoubleSpinBox,QLineEdit{border:1px solid #384252;background:#2b323e;border-radius:4px;padding:6px 9px}
+    QPushButton:hover{background:#414c5f}
+    QPushButton#accent{background:#efa84c;color:#171a1f;font-weight:bold}
+    QListWidget{border:1px solid #354051;border-radius:4px}
+    QListWidget::item{padding:4px 9px}
+    QListWidget::item:selected{background:#3e586f;color:white}
+    QScrollBar:vertical{background:#1a1e25;width:10px}
+    QScrollBar::handle:vertical{background:#505c6e;min-height:30px}
+    """)
+    MAPS.mkdir(parents=True,exist_ok=True)
+    window=Editor();window.showMaximized();window.view.setFocus()
+    return app,window
+
+if __name__=='__main__':
+    app,window=start()
+    sys.exit(app.exec())
