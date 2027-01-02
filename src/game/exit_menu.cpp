@@ -55,11 +55,12 @@ constexpr char kConfirmPage[] = "ConfirmWarning";
 constexpr float kPitch = 25.0f;  // between the stock buttons
 
 // buttons under the stock ones: their clips, the flashes on them and the first one's depth, the others' over it
+constexpr char kVersus[] = "VersusButton";
 constexpr char kCoop[] = "CoopButton";
 constexpr char kButtonName[] = "QuitButton";
 // The title without Continue skips the first entry.
-constexpr const char* kAdded[] = {"RC_Profile", kCoop, "UpdateButton", kButtonName};
-constexpr const char* kFlashes[] = {"RC_Flash0", "RC_Flash1", "RC_Flash2", "RC_Flash3"};
+constexpr const char* kAdded[] = {"RC_Profile", kCoop, kVersus, "UpdateButton", kButtonName};
+constexpr const char* kFlashes[] = {"RC_Flash0", "RC_Flash1", "RC_Flash2", "RC_Flash3", "RC_Flash4"};
 constexpr int kMostAdded = int(std::size(kAdded));
 constexpr int kButtonDepth = 100;
 constexpr int kFlashDepth = kButtonDepth + kMostAdded;
@@ -92,9 +93,9 @@ struct TitleMenu {
 };
 // as the game loads them (0x1F8BF2, 0x1F8C04); longest name first, they are compared by prefix
 constexpr TitleMenu kTitleMenus[] = {
-    {"blacktitlemenu2", "options_text", "startButton", "optionsButton", 7, 46, 3, {kNone, kNone, kQuit}, 0, {}},
+    {"blacktitlemenu2", "options_text", "startButton", "optionsButton", 7, 46, 4, {kNone, kNone, kNone, kQuit}, 0, {}},
     {"blacktitlemenu", "operatorprofile_text", "continueButton", "profileButton", 11, 49,
-     4, {{"$FE_OPERATORPROFILE", "OperatorProfile"}, kNone, kNone, kQuit},
+     5, {{"$FE_OPERATORPROFILE", "OperatorProfile"}, kNone, kNone, kNone, kQuit},
      2, {{"optionsButton", "options_text", {"$RC_LOADMISSION", "MissionModeSelect"}},
          {"profileButton", "operatorprofile_text", {"$FE_OPTIONS", "OptionsMenuXbox"}}}},
 };
@@ -175,6 +176,8 @@ const char* AddButtons(X86Context& ctx, const TitleMenu& title, uint32_t root, u
             if (!SetEntry(ctx, buttons[i], buttons[i], title.add[i])) return "entry";
         } else if (kAdded[kMostAdded - title.added + i] == kCoop) {
             if (!game::CoopLabel(ctx, buttons[i])) return "co-op label";
+        } else if (kAdded[kMostAdded - title.added + i] == kVersus) {
+            if (!game::CoopRow(ctx,22,buttons[i],"VERSUS")) return "versus label";
         } else if (!game::CoopRow(ctx, 21, buttons[i], updates::label(false))) return "update label";
         Follow(buttons[i], lead, i);
     }
@@ -665,11 +668,129 @@ struct ServerBrowser {
     }
 };
 static ServerBrowser servers;
+
+// Share the native Flash rows, but never advertise or join a campaign
+// session from the Versus front end.
+struct VersusMenu {
+    enum Page { Network, Action, Host, Rules, Join, Summary } page=Network;
+    bool open=false, lan=false, team=false, hidden=false, fire=false;
+    bool ads=true, lean=true, sprint=true;
+    int edit=-1, map=0, seats=8, score=25, minutes=10, delay=5;
+    std::string server;
+
+    void go(X86Context& ctx,Page next,int row=0) {
+        page=next;
+        edit=-1;
+        flash::Focus(ctx,lobbyRows[ServerBrowser::order[row]]);
+    }
+    bool draw(X86Context& ctx,uint32_t ui,uint32_t focus,unsigned action) {
+        const int count=page==Rules?10:page==Host?countHost():page==Summary?1:page==Join?1:2;
+        servers.layout(ctx,count);
+        int row=-1;
+        for(int i=0;i<count;i++) {
+            auto clip=lobbyRows[ServerBrowser::order[i]];
+            if(i) {
+                Follow(clip,lobbyRows[0]);
+                G<float>(clip+flash::kClipY)=G<float>(lobbyRows[0]+flash::kClipY)+i*(count>7?21.f:kPitch);
+            }
+            if(clip==focus) row=i;
+        }
+        auto show=[&](int i,const std::string& label){game::CoopRow(ctx,ServerBrowser::order[i],0,label.c_str());};
+        bool ok=action==kInputConfirm, back=action==kInputBack;
+        int step=action==kInputLeft?-1:(ok || action==kInputRight)?1:0;
+        if(edit>=0) {
+            setup.nameField(ctx,ui,action,ServerBrowser::order[edit],!lan && edit==0?&server:nullptr);
+            if(!input::coopName.active()) edit=-1;
+            return true;
+        }
+        if(back && page==Network) return false;
+        if(back || step) W32(ui+kMenuInput,0);
+        if(back) {
+            if(page==Action) go(ctx,Network,lan);
+            else if(page==Rules) go(ctx,Host,countHost()-1);
+            else if(page==Summary) go(ctx,Rules,9);
+            else go(ctx,Action,page==Join);
+            return true;
+        }
+        auto player=coop::configuredName();
+        auto room=server.empty()?player:server;
+        auto mode=team?"TEAM DEATHMATCH":"DEATHMATCH";
+        if(page==Network) {
+            show(0,"SERVER");show(1,"LAN");
+            if(ok && row>=0) {lan=row==1;go(ctx,Action);}
+        } else if(page==Action) {
+            show(0,"HOST GAME");show(1,"JOIN GAME");
+            if(ok && row>=0) go(ctx,row?Join:Host);
+        } else if(page==Join) {
+            show(0,"BACK");
+            if(ok) go(ctx,Action,1);
+        } else if(page==Host) {
+            if(!lan) {
+                if(row==2 && step) hidden=!hidden;
+                show(0,"SERVER  "+(room.empty()?"BLACK":room));
+                show(2,hidden?"< PRIVATE >":"< PUBLIC >");
+            }
+            show(!lan,"PLAYER  "+(player.empty()?"DEFAULT":player));
+            if(row==count-2 && step) seats=2+(seats-2+step+7)%7;
+            show(count-2,"< MAX PLAYERS  "+std::to_string(seats)+" >");
+            show(count-1,"MATCH SETTINGS");
+            if(ok && (row==0 || row==!lan)) {
+                edit=row;
+                input::coopName.begin(lan || row?player:room);
+            } else if(ok && row==count-1) go(ctx,Rules);
+        } else if(page==Rules) {
+            if(step) switch(row) {
+                case 0: team=!team;break;
+                case 1: map=(map+step+8)%8;break;
+                case 2: score=(score+step*5+105)%105;break;
+                case 3: minutes=(minutes+step*5+65)%65;break;
+                case 4: delay=(delay+step+16)%16;break;
+                case 5: if(team) fire=!fire;break;
+                case 6: ads=!ads;break;
+                case 7: lean=!lean;break;
+                case 8: sprint=!sprint;break;
+                case 9: if(ok) go(ctx,Summary);break;
+            }
+            auto choice=[&](int i,std::string text){show(i,"< "+text+" >");};
+            choice(0,team?"TEAM DEATHMATCH":"DEATHMATCH");
+            choice(1,missionNames[map]);
+            choice(2,"KILL LIMIT  "+(score?std::to_string(score):"OFF"));
+            choice(3,"TIME  "+(minutes?std::to_string(minutes)+" MIN":"OFF"));
+            choice(4,"RESPAWN  "+(delay?std::to_string(delay)+" SEC":"INSTANT"));
+            if(team) choice(5,fire?"FRIENDLY FIRE  ON":"FRIENDLY FIRE  OFF");
+            else show(5,"FRIENDLY FIRE  --");
+            choice(6,ads?"ADS  ON":"ADS  OFF");
+            choice(7,lean?"LEAN  ON":"LEAN  OFF");
+            choice(8,sprint?"SPRINT  ON":"SPRINT  OFF");
+            show(9,"REVIEW MATCH");
+        } else {
+            show(0,"EDIT SETTINGS");
+            auto detail=[&](int i,std::string label) {
+                auto clip=lobbyRows[8+i];
+                Follow(clip,lobbyRows[0]);
+                G<float>(clip+flash::kClipY)+=10.f+i*23.f;
+                Visible(clip,true);
+                game::CoopRow(ctx,8+i,0,label.c_str());
+            };
+            detail(0,lan?"LAN":hidden?"PRIVATE SERVER":"PUBLIC SERVER");
+            detail(1,mode);
+            detail(2,std::string(missionNames[map])+"   "+std::to_string(seats)+" PLAYERS");
+            detail(3,(score?std::to_string(score)+" KILLS":"NO KILL LIMIT")+std::string("   ")+(minutes?std::to_string(minutes)+" MIN":"NO TIMER"));
+            detail(4,"RESPAWN  "+std::to_string(delay)+" SEC");
+            detail(5,std::string("ADS ")+(ads?"ON":"OFF")+"   LEAN "+(lean?"ON":"OFF"));
+            detail(6,std::string("SPRINT ")+(sprint?"ON":"OFF")+(team?(fire?"   FF ON":"   FF OFF"):""));
+            if(ok) go(ctx,Rules);
+        }
+        return true;
+    }
+    int countHost() const {return lan?3:5;}
+};
+static VersusMenu versus;
 static constexpr struct { coop::MovementRule bit; const char* label; } squadRules[]={
     {coop::Ads,"ADS"}, {coop::Lean,"LEAN"}, {coop::Sprint,"SPRINT"}
 };
 
-static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint32_t root,uint32_t lead,uint32_t extra,uint32_t quit) {
+static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint32_t root,uint32_t lead,uint32_t extra,uint32_t versusButton,uint32_t quit) {
     auto focus=Member(ctx,Member(ctx,root,"MyMenu"),"mFocusButton");
     auto input=InputTaken(ui)?R32(ui+kMenuInput):0;
     auto now=GetTickCount64();
@@ -690,7 +811,11 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
             if(!autoLobby && input==kInputConfirm && focus!=extra &&
                !std::getenv("BLACK_TEST_PAD")) coop::leave();
         }
-        if(!autoLobby && (focus!=extra || input!=kInputConfirm)) return;
+        if(!autoLobby && ((focus!=extra && focus!=versusButton) || input!=kInputConfirm)) return;
+        versus.open=!autoLobby && focus==versusButton;
+        versus.page=VersusMenu::Network;
+        versus.edit=-1;
+        game::CoopRow(ctx,kCoopHeading,0,versus.open?"VERSUS":"CO-OP");
         autoLobby=false;
         if(previewRequested) {
             previewRequested=false;
@@ -728,6 +853,8 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
     G<float>(heading+flash::kClipY)=G<float>(lobbyRows[0]+flash::kClipY)-67.f;
     Visible(heading,now-headingStart>=65);
     auto build=lobbyRows[kCoopBuild];
+    game::CoopRow(ctx,kCoopBuild,0,versus.open?
+        (versus.page==VersusMenu::Join?"MATCHMAKING NOT AVAILABLE":"MATCH SETUP PREVIEW"):"BUILD " BLACK_COOP_BUILD);
     Follow(build,heading);
     G<float>(build+flash::kClipY)=G<float>(lobbyRows[0]+flash::kClipY)-32.f;
     G<float>(build+flash::kClipScaleX)=G<float>(build+flash::kClipScaleY)=.72f;
@@ -742,7 +869,9 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         Follow(lobbyRows[4],lobbyRows[2]);
         Follow(lobbyRows[3],lobbyRows[4]);
 
-        if(coop::enabled()) {
+        if(versus.open) {
+            if(versus.draw(ctx,ui,focus,input)) return;
+        } else if(coop::enabled()) {
             bool host=coop::seat()==1;
             constexpr int rows[]={0,1,12,2,4,8,9,10,11,6,3};
             if(servers.linked!=-2) {
@@ -814,7 +943,8 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         lobbyOpen=false;
         for(int i=0;i<stockCount;i++) Visible(stock[i],true);
         Visible(extra,true); Visible(quit,true);
-        flash::Focus(ctx,extra);
+        flash::Focus(ctx,versus.open?versusButton:extra);
+        versus.open=false;
         coop::titleLobby(false,false);
         if(coop::enabled()) coop::leave();
         return;
@@ -913,9 +1043,11 @@ void UpdateButton(X86Context& ctx, uint32_t ui, const TitleMenu& title, uint32_t
         auto profile = title.renamed ? Member(ctx, holder, kAdded[0]) : 0;
         if (profile) Follow(profile, lead);
         if (extra) Follow(extra, profile ? profile : lead);
+        auto vs=Member(ctx,holder,kVersus);
+        if(vs && extra) Follow(vs,extra);
         auto update=Member(ctx,holder,"UpdateButton");
         if(update && extra) {
-            Follow(update,extra);
+            Follow(update,vs?vs:extra);
             const bool confirm=!lobbyOpen && launchUntil<=GetTickCount64() && InputTaken(ui) &&
                 R32(ui+kMenuInput)==kInputConfirm &&
                 Member(ctx,Member(ctx,root,"MyMenu"),"mFocusButton")==update;
@@ -934,7 +1066,8 @@ void UpdateButton(X86Context& ctx, uint32_t ui, const TitleMenu& title, uint32_t
             }
         }
         Follow(button,update ? update : (extra ? extra : lead));
-        if(extra && lobbyRows[0]) NativeLobby(ctx,ui,title,root,lead,extra,button);
+        if(extra && lobbyRows[0]) NativeLobby(ctx,ui,title,root,lead,extra,vs,button);
+        if(vs) Visible(vs,!lobbyOpen);
         if(update) Visible(update,!lobbyOpen);
         if(profile) Visible(profile,!lobbyOpen);
         if(!lobbyOpen) PlayEffects(ctx, static_cast<const char*>(HostPtr(ui + kPageName)), title, holder);

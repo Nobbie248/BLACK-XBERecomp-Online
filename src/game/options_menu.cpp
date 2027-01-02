@@ -143,7 +143,7 @@ enum { kTitle, kEntry, kName = kEntry + kEntries, kValue = kName + kSlots, kFiel
 constexpr uint32_t kFieldSize = 64;
 static uint32_t headingVariable{};
 constexpr int kHeadingField=kFields+1+19;
-Field g_fields[kHeadingField+3];
+Field g_fields[kHeadingField+4];
 
 struct Page {
     const Host* host = nullptr;
