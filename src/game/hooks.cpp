@@ -3164,6 +3164,24 @@ static bool InactivePlayer(uint32_t actor) {
         return localFallen || coop::spectating() || coop::joiningInOrbit();
     return !coop::sameArea(seat) || !coop::remoteSoldierReady(seat);
 }
+// Hearing, damage and scripted alerts also insert targets without running
+// the visibility scan. Reject them at the shared native table entrance.
+X86_EXTERN_FUNC(__imp__sub_001A7930);
+X86_FUNC(sub_001A7930) {
+    if(coop::useAlly() && coop::controlsEnemies() && R32(kWorld)) {
+        auto world=R32(0x2d1988), table=R32(ctx.esp+4), slot=R32(ctx.esp+8);
+        if(world && table && slot<32 && !R32(world+0xfb0+12*slot) &&
+           InactivePlayer(R32(world+0xfb4+12*slot))) {
+            auto brain=R32(table+0x130);
+            if(brain && table==brain+0x160 && TrackedEnemy(R32(brain+0x8c))) {
+                ctx.eax=0xffffffffu;
+                ctx.esp+=16; // native no-candidate result, ret 0x0C
+                return;
+            }
+        }
+    }
+    __imp__sub_001A7930(ctx,base);
+}
 static void ForgetInactivePlayers(X86Context ctx,uint32_t brain,MissionEnemy& enemy) {
     auto world=R32(0x2d1988), table=brain+0x160;
     if(!world || R32(table+0x130)!=brain || R32(brain+0x8c)!=enemy.actor) return;

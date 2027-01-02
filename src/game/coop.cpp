@@ -3745,17 +3745,22 @@ StartState titleLobby(bool open,bool start) {
         }
         host.leftBriefing=false;
     }
+    // A guest can arrive after the title start request was sent. Match the
+    // host's first map as well as subsequent campaign maps.
+    bool firstMap=(flags&InitialSelect)!=0;
+    unsigned select=flags&~InitialSelect;
     if(page>=1 && page<=8 && !packet.mission && host.connected(now) &&
        now-host.campaignAt<std::chrono::milliseconds(750) &&
-       (flags==Between || flags==AtSelect || flags==(AtSelect|AllHere) || flags==(AtSelect|AllHere|Commit))){
+       (flags==Between || select==AtSelect || select==(AtSelect|AllHere) || select==(AtSelect|AllHere|Commit))){
         choice=page-1;
         set(host,ready);
         // A new player has no previous results to save. Let them enter the
         // upcoming map immediately, but only a matching host commit can load it.
-        if(!packet.progress.level || !packet.progress.attempt)
+        if(!firstMap && (!packet.progress.level || !packet.progress.attempt))
             return StartState::Waiting;
         awaitingBriefing=true;
-        entryMap={page,packet.progress.level,packet.progress.attempt};
+        entryMap=firstMap?BriefingEntry{}:BriefingEntry{page,packet.progress.level,packet.progress.attempt};
+        if(firstMap) { progress={};missionFailed=retryApplied=false; }
         nextState=0;
         joining={};needHostMap=true;mapLocked=false;committedMission=0;
         set(host,ready|ack);

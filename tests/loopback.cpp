@@ -1053,6 +1053,12 @@ int main(int argc, char **argv) {
             links[0]=std::make_unique<Link>();
             auto& h=*links[0];
             h.campaignAt=h.seen=Clock::now();
+            h.peerReady=16; // joined after the title start request
+            h.campaign.next=InitialSelect|AtSelect|AllHere|(4<<8);
+            assert(titleLobby(true,false)==StartState::Launch && missionChoice()==3);
+            assert(nextLobby(true,true,3,true)==StartState::Ready && !prepareMissionLoad());
+            h.campaign.next=ReturnLobby;
+            assert(nextLobby(true,false,3,true)==StartState::ReturnLobby);
             h.campaign.progress={123,4};
             h.campaign.next=Between|(3<<8);
             assert(titleLobby(true,false)==StartState::Launch && missionChoice()==2);
