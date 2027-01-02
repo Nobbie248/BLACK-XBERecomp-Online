@@ -1175,7 +1175,10 @@ void Tick(X86Context& ctx, uint32_t ui) {
         } else if(!initial && advance && HasPrefix(page,"Difficulty")) {
             W32(ui+kMenuInput,InputTaken(ui) && !R32(ui+kPageLeaving)?kInputConfirm:0);
         } else if(advance && HasPrefix(page,"FMVPlayer")) {
-            if(finishedMission==briefing) coop::armReplay(coop::missionMaps[briefing]);
+            // A lobby launch after Mission Failed can reuse the same world
+            // without ever showing Results. The normal loader disarms this
+            // fallback if it already reset the attempt before scripts start.
+            if(coop::enabled()) coop::armReplay(coop::missionMaps[briefing]);
             finishedMission=-1;
             afterResults=advance=false;
         }

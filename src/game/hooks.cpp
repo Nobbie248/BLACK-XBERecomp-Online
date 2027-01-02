@@ -6382,7 +6382,7 @@ X86_FUNC(sub_0020D400) {
             // Wait for the live mission state before clearing failure input.
             if(failedMission && state==0x21028) {
                 auto retry=coop::pendingRetry();
-                if(retry!=coop::Retry::None) {
+                if(retry==coop::Retry::Restart || retry==coop::Retry::Continue) {
                     if(retry==coop::Retry::Restart) std::memset(collected,0,sizeof(collected));
                     ResetCoopAttempt();
                 }
