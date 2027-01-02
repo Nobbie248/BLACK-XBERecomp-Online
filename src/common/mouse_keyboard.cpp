@@ -403,10 +403,10 @@ bool TakeMouse(float& dx, float& dy, bool aim) {
 }
 
 void TestLean(int direction) { g_lean = direction; }
-int Lean() { return g_lean; }
+int Lean() { return coop::typing() ? 0 : g_lean.load(); }
 
 void Keyboard(Pad& p, bool orbit, bool packOnY) {
-    if (!Active()) {
+    if (!Active() || coop::typing()) {
         g_settle = true;
         g_lean = 0;
         return;
@@ -588,6 +588,20 @@ std::string ButtonKey(int button) {
         return name;
     }
     return {};
+}
+
+std::string HealthPackKeys() {
+    // The action stays the same when a controller preset moves packs to Y.
+    // Include the alternate box in the settings panel as well as the primary.
+    std::lock_guard lock(g_bind_lock);
+    std::string keys;
+    for (int vk : g_binds[HostAction("health_pack")]) {
+        if (LeanKey(g_binds, vk)) continue;
+        if (!keys.empty()) keys += " / ";
+        keys += vk == VK_ESCAPE ? "Esc" : Label(vk);
+    }
+    std::transform(keys.begin(), keys.end(), keys.begin(), [](unsigned char c) { return char(std::toupper(c)); });
+    return keys;
 }
 
 int PressedKey() {

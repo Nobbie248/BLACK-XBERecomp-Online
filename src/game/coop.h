@@ -352,7 +352,8 @@ struct Progress {
 };
 void reportMissionFailure();
 bool hostFailed();
-enum class Retry : unsigned { None=0, Restart=2, Continue=4 };
+enum class Retry : unsigned { None=0, Restart=2, Continue=4, Lobby=6 };
+bool quitTransition();
 void confirmRetry(Retry choice);
 Retry hostRetry(bool consume=true);
 Retry pendingRetry();

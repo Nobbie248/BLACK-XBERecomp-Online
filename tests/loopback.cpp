@@ -157,7 +157,7 @@ int main(int argc, char **argv) {
             beginResults(1,true); // Treneska -> Naszran Town (internal ID 5)
             assert(missionChoice()==2);
         }
-        bool mapOpen=false,waiting=false,ready=false,launched=false;
+        bool mapOpen=false,ready=false,launched=false;
         while(Clock::now()-start<std::chrono::seconds(10)){
             auto age=Clock::now()-start;
             poll();
@@ -172,10 +172,10 @@ int main(int argc, char **argv) {
                 }
             }else if(!mapOpen){
                 auto state=titleLobby(true,false);
-                if(missionChoice()==2 && state==StartState::Waiting)waiting=true;
                 if(state==StartState::Launch){
                     assert(missionChoice()==2 && !progress.level && !pendingJoin().mission);
-                    assert(!saving || waiting);
+                    if(saving) assert((links[0]->campaign.next&255)==Between);
+                    assert(!prepareMissionLoad());
                     mapOpen=true;
                 }
             }else{
@@ -740,6 +740,10 @@ int main(int argc, char **argv) {
             pose.trigger=0;
             roster[1]=pose;motionView[1].advance(pose,at);
             assert(remoteSoldierReady(2));
+            roster[1].equipped|=Fallen;
+            assert(!remoteSoldierReady(2)); // old rendered pose still standing
+            roster[1]=pose;
+            assert(remoteSoldierReady(2));
             roster[1]={};motionView[1]={};
             assert(!remoteSoldierReady(2));
             puts("PASS no soldier for empty or orbiting seat, live join and disconnect");
@@ -1043,6 +1047,42 @@ int main(int argc, char **argv) {
             for(auto& l:links) l.reset();
             slot=0;nextState=0;needHostMap=false;
             puts("PASS briefing back, guest return, host cancellation and stale packet rejection");
+        }
+        {
+            slot=2;
+            links[0]=std::make_unique<Link>();
+            auto& h=*links[0];
+            h.campaignAt=h.seen=Clock::now();
+            h.campaign.progress={123,4};
+            h.campaign.next=Between|(3<<8);
+            assert(titleLobby(true,false)==StartState::Launch && missionChoice()==2);
+            assert(nextLobby(true,true,2,true)==StartState::Waiting && !prepareMissionLoad());
+            h.campaign.next=ReturnLobby;
+            h.campaign.progress.attempt=3;
+            assert(nextLobby(true,false,2,true)==StartState::Waiting);
+            h.campaign.progress.attempt=4;
+            assert(nextLobby(false,false,2,true)==StartState::ReturnLobby);
+            assert(!entryMap.page && !prepareMissionLoad());
+            slot=1;
+            links[1]=std::make_unique<Link>();links[2]=std::make_unique<Link>();
+            progress={123,4};
+            beginResults(1,true);
+            assert(quitTransition() && nextState==ReturnLobby && !upcoming);
+            assert(!prepareMissionLoad());
+            nextState=0;awaitingBriefing=false;
+            assert(!quitTransition()); // ordinary pause quit still leaves the match
+            reportMissionFailure();
+            assert(quitTransition() && nextState==ReturnLobby);
+            slot=2;nextState=0;
+            h.campaign.next=Failed|ReturnLobby;
+            h.campaignAt=Clock::now();
+            assert(hostRetry(false)==Retry::Lobby && !quitTransition());
+            assert(hostRetry()==Retry::Lobby && quitTransition());
+            assert(nextState==ReturnLobby && !prepareMissionLoad());
+            for(auto& l:links) l.reset();
+            slot=0;nextState=0;progress={};needHostMap=awaitingBriefing=false;
+            missionFailed=retryApplied=false;retryChoice=Retry::None;
+            puts("PASS join during save, stale host cancellation, return after results or failure and normal quit");
         }
         {
             for(auto& l:links) l=std::make_unique<Link>();

@@ -40,6 +40,7 @@ bool TexturesKey(int vk);  // the toggle texture replacement action, the same
 // the first key bound to a pad button, upper case, empty for none: 0 to 7 A B X Y black white and the triggers,
 // 8 to 15 dpad up down left right, start, back, the thumbs
 std::string ButtonKey(int button);
+std::string HealthPackKeys();
 
 // the game's own menus
 void SeenPad(const Pad& pad);  // a controller's report before the keys join it: its input hides the cursor

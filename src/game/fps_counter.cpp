@@ -144,7 +144,7 @@ static void DrawLink(X86Context& ctx,uint32_t font,const View& view,float mid,ap
         const bool keyboard=input::KeyboardActive();
         if(keyboard || coop::packLayout().onY) {
             // Native Y glyph from the game's pickup prompt table.
-            auto key=keyboard?input::ButtonKey(9):std::string("\xB0");
+            auto key=keyboard?input::HealthPackKeys():std::string("\xB0");
             if(key.empty()) return;
             auto label="HOLD "+key;
             float x=(TextWidth(font,label.c_str())-TextWidth(font,suffix))*.5f;

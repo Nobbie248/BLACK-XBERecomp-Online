@@ -1070,7 +1070,8 @@ void Tick(X86Context& ctx, uint32_t ui) {
             auto retry=coop::hostRetry();
             if(retry!=coop::Retry::None) {
                 W32(ui+kMenuInput,0);
-                CallGuest(ctx,retry==coop::Retry::Restart?0x124190:0x1240d0,{});
+                CallGuest(ctx,retry==coop::Retry::Lobby?0x124750:
+                    retry==coop::Retry::Restart?0x124190:0x1240d0,{});
                 return;
             }
         }
@@ -1106,6 +1107,15 @@ void Tick(X86Context& ctx, uint32_t ui) {
     static int finishedMission=-1;
     if(!coop::enabled()) finishedMission=-1;
     if(!coop::enabled() || FindTitleMenu(page)) {
+        // Some post-results pages exit directly to the title without going
+        // through the map's Back handler. Keep the same co-op room there too.
+        if(afterResults && coop::enabled() && !advance) {
+            if(coop::seat()==1) coop::quitTransition();
+            autoLobby=true;
+            lobbyOpen=false;
+            launchUntil=0;
+            W32(ui+kMenuInput,kNoInput);
+        }
         if(!coop::enabled() || afterResults) briefing=-1;
         afterResults=advance=missedTarget=false;
     }
@@ -1245,6 +1255,14 @@ X86_FUNC(sub_001F5B90) {
 // when a later Results screen returns the squad to the title movie.
 static void ConfirmMissionQuit() {
     quitMission=coop::enabled();
+    if(quitMission && coop::quitTransition()) {
+        quitMission=false;
+        autoLobby=true;
+        lobbyOpen=false;
+        launchUntil=0;
+        briefing=-1;
+        return;
+    }
     // Start the asynchronous handoff on confirmation. Some title pages
     // take a long time to appear, or bypass the normal title menu.
     if(quitMission && coop::seat()==1 && online::active()) online::stop();

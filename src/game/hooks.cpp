@@ -3155,6 +3155,36 @@ static uint32_t SelectedTarget(uint32_t brain) {
     if(slot>=32 || R32(world+0xfb0+slot*12)) return 0;
     return R32(world+0xfb4+slot*12);
 }
+// Spectating keeps the first-person controller alive at one HP. Native
+// perception can't distinguish that controller from a living player.
+static bool InactivePlayer(uint32_t actor) {
+    auto seat=ActorSeat(actor);
+    if(!seat) return false;
+    if(seat==unsigned(coop::seat()))
+        return localFallen || coop::spectating() || coop::joiningInOrbit();
+    return !coop::sameArea(seat) || !coop::remoteSoldierReady(seat);
+}
+static void ForgetInactivePlayers(X86Context ctx,uint32_t brain,MissionEnemy& enemy) {
+    auto world=R32(0x2d1988), table=brain+0x160;
+    if(!world || R32(table+0x130)!=brain || R32(brain+0x8c)!=enemy.actor) return;
+    for(unsigned i=0;i<3;i++) {
+        auto entry=table+i*0x60, slot=R32(entry);
+        if(slot>=32 || R32(world+0xfb0+12*slot)) continue;
+        auto actor=R32(world+0xfb4+12*slot);
+        if(!InactivePlayer(actor)) continue;
+        // Native removal releases the aim action, visibility and slot mask
+        // together. Clearing just the selected index leaves the gun firing.
+        auto call=ctx;
+        call.eax=entry;
+        call.edx=table;
+        CallGuest(call,0x1a7810,{});
+        if(enemy.rocketTarget==actor) {
+            enemy.rocketTarget=0;
+            enemy.rocketSince=enemy.rocketSeen={};
+        }
+        combatLog("forget inactive target %x seat %u\n",enemy.key,ActorSeat(actor));
+    }
+}
 // Tower and scripted brains can omit the usual squad scan. Keep the
 // native visibility test and threat table, including their three-slot cap.
 static void OfferPlayers(X86Context original,uint32_t brain,MissionEnemy* enemy,const uint32_t (&targets)[4]) {
@@ -3197,19 +3227,19 @@ X86_FUNC(sub_001AD440) {
     auto brain=R32(R32(ctx.esp+4));
     auto enemy=brain?TrackedEnemy(R32(brain+0x8c)):nullptr;
     if(!enemy) return __imp__sub_001AD440(ctx,base);
+    ForgetInactivePlayers(ctx,brain,*enemy);
 
     // Preserve the native squad. Fill vacant scan slots, then scan any
     // overflow separately without dropping an existing friendly NPC.
     auto slots=world+0x22974;
     uint32_t saved[4],scan[4],overflow[4]{},targets[4]{};
     std::memcpy(saved,HostPtr(slots),16);
-    std::memcpy(scan,saved,16);
+    for(unsigned i=0;i<4;i++) scan[i]=InactivePlayer(saved[i])?0:saved[i];
     unsigned count=0;
     for(unsigned seat=1;seat<=4;seat++) {
-        coop::Pose pose{};
         if(seat==unsigned(coop::seat()) || !coop::sameArea(seat)) continue;
         auto actor=SeatActor(seat);
-        if(!actor || !coop::seatPose(seat,pose) || (pose.trigger&coop::Down)) continue;
+        if(!actor || !coop::remoteSoldierReady(seat)) continue;
         targets[seat-1]=actor;
         if(std::find(scan,scan+4,actor)!=scan+4) continue;
         auto freeSlot=std::find(scan,scan+4,0u);
@@ -3333,14 +3363,15 @@ static void SyncEnemy(X86Context ctx,uint32_t actor) {
     if(!(hp>0 && hp<=1000)) return;
     auto brain=R32(actor+0x324);
     if(brain && coop::controlsEnemies()) {
+        // Scripted enemies can skip the first-contact scan entirely.
+        ForgetInactivePlayers(ctx,brain,e);
         if(LifeClock::now()-e.lastSight>std::chrono::milliseconds(220) &&
            R32(actor+0x39c)==1 && R32(brain+0x8c)==actor) {
             uint32_t targets[4]{};
             for(unsigned seat=1;seat<=4;seat++) {
                 if(seat==unsigned(coop::seat()) || !coop::sameArea(seat)) continue;
                 auto peer=SeatActor(seat);
-                coop::Pose pose{};
-                if(peer && !R32(peer+0x384) && coop::seatPose(seat,pose) && !(pose.trigger&coop::Down))
+                if(peer && !R32(peer+0x384) && coop::remoteSoldierReady(seat))
                     targets[seat-1]=peer;
             }
             OfferPlayers(ctx,brain,&e,targets);
@@ -6304,6 +6335,11 @@ static void DropRemoteSoldiers(X86Context ctx,bool all) {
         if(!actor || droppedBody[seat]) continue;
         if((peer.trigger&coop::Down) && !(peer.equipped&coop::Fallen)) continue;
         droppedBody[seat]=true;
+        // Clear references before this actor loses its co-op seat identity.
+        if(coop::controlsEnemies()) for(auto& e:mission) {
+            if(!e.actor || e.killed || TrackedEnemy(e.actor)!=&e || R32(e.actor+0x384)) continue;
+            if(auto brain=R32(e.actor+0x324)) ForgetInactivePlayers(ctx,brain,e);
+        }
         PlaceSoldier(actor,peer);
         if(actor==netActor) {
             netActor=netBrain=netSerial=0;

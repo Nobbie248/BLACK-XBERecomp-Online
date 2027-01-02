@@ -1240,6 +1240,7 @@ struct Link {
         }
         if(!searching && now>=nextCampaign && (progress.level || nextState || upcoming || now<skipUntil)) {
             CampaignPacket packet{0x454b4c42,room,++campaignSeq,now<skipUntil?skipKey:0,progress,missionFailed?unsigned(Failed):nextState};
+            if(missionFailed && nextState==ReturnLobby) packet.next|=ReturnLobby;
             if(hosting && upcoming && !packet.next)
                 packet.next=Between|(upcoming<<8);
             if(!hosting && entryMap.page && (packet.next&AtSelect)){
@@ -2258,8 +2259,12 @@ unsigned triggerPoses(Pose (&poses)[4]) {
     return mask;
 }
 bool remoteSoldierReady(int seat) {
-    Pose pose{};
-    return seat!=slot && seatPose(seat,pose) && !(pose.trigger&Down) && !(pose.equipped&Fallen);
+    std::lock_guard lock(gate);
+    if(!slot || seat<1 || seat>4 || seat==slot) return false;
+    // A death takes effect on receipt, even during visual interpolation.
+    const auto& pose=roster[seat-1];
+    return valid(pose) && !(pose.trigger&Down) && !(pose.equipped&Fallen) &&
+        valid(motionView[seat-1].shown);
 }
 bool soldierPose(Pose& pose,float* velocity) {
     return seatPose(slot==1?2:1,pose,velocity);
@@ -3377,6 +3382,13 @@ Retry hostRetry(bool consume) {
     auto& p=l.campaign;
     if(Clock::now()-l.campaignAt>=std::chrono::seconds(1) ||
        p.progress.level!=progress.level) return Retry::None;
+    if(p.next==(Failed|ReturnLobby) && !p.mission && p.progress.attempt==progress.attempt) {
+        if(consume) {
+            retryApplied=true;
+            retryChoice=Retry::Lobby;
+        }
+        return Retry::Lobby;
+    }
     bool loaded=(p.returning&8)!=0;
     if(p.progress.attempt!=progress.attempt+unsigned(loaded) ||
        (loaded ? !playable(p) : !(p.next&Failed))) return Retry::None;
@@ -3507,6 +3519,33 @@ static unsigned lobbyMembers() {
 #endif
     return 0;
 }
+// Leave the map, not the room. Keep the attempt identity until everyone
+// has made it back through their own results and storage screens.
+static void cancelBriefing(bool guestBack) {
+    queued=-1;
+    upcoming=committedMission=0;
+    joining={};
+    entryMap={};
+    awaitingBriefing=true;
+    clearStart();
+    nextState=ReturnLobby;
+    for(auto& l:links) if(l) {
+        l->leftBriefing=guestBack;
+        l->localReady=l->acceptedPage=l->acceptedTicket=0;
+        if(slot==1) l->peerReady=0;
+        l->heartbeat=l->nextCampaign={};
+    }
+}
+bool quitTransition() {
+    std::lock_guard lock(gate);
+    if(!slot || !links[0] || awaitingSeats || (nextState&Commit)) return false;
+    if(slot==1) {
+        if(!missionFailed && !upcoming && !awaitingBriefing && !nextState) return false;
+    } else if(!missionFailed || !retryApplied || retryChoice!=Retry::Lobby) return false;
+    cancelBriefing(false);
+    pump({},Clock::now());
+    return true;
+}
 // The initial briefing has no campaign progress yet. Later briefings
 // also match the completed objective table and attempt. Only P1 commits.
 StartState nextLobby(bool open,bool start,unsigned map,bool initial,bool back) {
@@ -3520,29 +3559,20 @@ StartState nextLobby(bool open,bool start,unsigned map,bool initial,bool back) {
         const auto& p=host.campaign;
         // Initial briefings have no attempt yet. The title heartbeat must
         // also withdraw its start request before we accept a cancellation.
-        bool same=initial ? (host.connected(now) && host.peerReady==16) :
+        bool same=entryMap.page ? (p.progress.level==entryMap.level && p.progress.attempt==entryMap.attempt) :
+            initial ? (host.connected(now) && host.peerReady==16) :
             (progress.level && progress.attempt && p.progress.level==progress.level &&
              p.progress.attempt==progress.attempt);
         if(nextState==ReturnLobby || (p.next==ReturnLobby && !p.mission &&
            now-host.campaignAt<std::chrono::seconds(2) && same)) {
-            nextState=ReturnLobby;
+            if(nextState!=ReturnLobby) cancelBriefing(false);
             pump({},now);
             return StartState::ReturnLobby;
         }
     }
     // A committed launch cannot be withdrawn halfway through its acknowledgements.
     if(back && !(nextState&Commit) && !awaitingSeats) {
-        queued=-1;
-        upcoming=0;
-        entryMap={};
-        clearStart();
-        nextState=ReturnLobby;
-        for(auto& l:links) if(l) {
-            l->leftBriefing=slot>1;
-            l->localReady=0;
-            if(slot==1) l->peerReady=0;
-            l->heartbeat=l->nextCampaign={};
-        }
+        cancelBriefing(slot>1);
         pump({},now);
         return StartState::ReturnLobby;
     }
@@ -3692,7 +3722,7 @@ StartState titleLobby(bool open,bool start) {
             participants=present;
             awaitingBriefing=true;
             // Don't advertise the previous attempt as an initial map commit.
-            if(nextState==ReturnLobby) progress={};
+            if(nextState==ReturnLobby) { progress={};missionFailed=retryApplied=false; }
             clearStart();nextState=0;
             return StartState::Launch;
         }
@@ -3707,7 +3737,7 @@ StartState titleLobby(bool open,bool start) {
     if(host.leftBriefing) {
         // Back on a guest should neither cancel everyone else's briefing
         // nor bounce the guest straight back into the same screen.
-        bool atMap=(host.peerReady&request) || ((flags&AtSelect) &&
+        bool atMap=(host.peerReady&request) || ((flags&(AtSelect|Between)) &&
             now-host.campaignAt<std::chrono::milliseconds(750));
         if(atMap && !start && host.connected(now)) {
             set(host,0);
@@ -3720,7 +3750,9 @@ StartState titleLobby(bool open,bool start) {
        (flags==Between || flags==AtSelect || flags==(AtSelect|AllHere) || flags==(AtSelect|AllHere|Commit))){
         choice=page-1;
         set(host,ready);
-        if(flags==Between || !packet.progress.level || !packet.progress.attempt)
+        // A new player has no previous results to save. Let them enter the
+        // upcoming map immediately, but only a matching host commit can load it.
+        if(!packet.progress.level || !packet.progress.attempt)
             return StartState::Waiting;
         awaitingBriefing=true;
         entryMap={page,packet.progress.level,packet.progress.attempt};
@@ -3740,7 +3772,7 @@ StartState titleLobby(bool open,bool start) {
     }
     bool connected=host.connected(now) && (host.peerReady&ready);
     if(connected && (host.peerReady&request) && host.peerPage) {
-        if(nextState==ReturnLobby) { nextState=0;progress={}; }
+        if(nextState==ReturnLobby) { nextState=0;progress={};missionFailed=retryApplied=false; }
         choice=host.peerPage-1;
         awaitingBriefing=true;
         joining={};committedMission=0;
