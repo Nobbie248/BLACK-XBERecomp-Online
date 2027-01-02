@@ -5586,31 +5586,40 @@ X86_FUNC(sub_001DDD90) {
     __imp__sub_001DDD90(ctx,base);
 }
 // 1E1DF7 filters type 44 entries by difficulty before allocating the pickup.
-// Use the Normal mask only for the inventory pack (1EADC9), never for
-// instant first aid, guns, ammo, objectives or the rest of the area.
+// PVP1 keeps the base stage for the player spawn but excludes campaign pickups.
+// Against All Odds uses the Normal mask only for inventory packs.
 X86_EXTERN_FUNC(__imp__sub_001E1800);
 X86_FUNC(sub_001E1800) {
-    if(!coop::againstAllOdds()) return __imp__sub_001E1800(ctx,base);
+    const bool skipPickups=arena::active;
+    if(!skipPickups && !coop::againstAllOdds()) return __imp__sub_001E1800(ctx,base);
     auto area=R32(ctx.esp+4),manager=R32(0x2d0d64);
     auto catalog=manager?R32(manager+0x5844):0;
     auto health=catalog?R32(catalog+0x10):0;
     auto entries=area?R32(area+4):0;
     std::vector<std::pair<uint32_t,uint8_t>> restore;
-    if(entries && health) for(unsigned i=0;i<R32(area);++i) {
+    if(entries && (skipPickups || health)) for(unsigned i=0;i<R32(area);++i) {
         auto row=entries+16*i;
         if(R32(row)!=44) continue;
         auto def=R32(row+4);
-        if(!def || R32(def+0x50)!=0) continue;
-        auto variant=G<uint8_t>(def+0x54);
-        if(variant>=G<uint8_t>(catalog+2) || R32(health+16*variant+8)!=0) continue;
+        if(!def) continue;
+        if(!skipPickups) {
+            if(R32(def+0x50)!=0) continue;
+            auto variant=G<uint8_t>(def+0x54);
+            if(variant>=G<uint8_t>(catalog+2) || R32(health+16*variant+8)!=0) continue;
+        }
         auto& mask=G<uint8_t>(def+0x57);
-        auto normal=coop::oddsPackMask(mask);
-        if(normal==mask) continue;
+        const auto filtered=skipPickups ? uint8_t(mask & ~7u) : coop::oddsPackMask(mask);
+        if(filtered==mask) continue;
         restore.emplace_back(def+0x57,mask);
-        mask=normal;
+        mask=filtered;
     }
     __imp__sub_001E1800(ctx,base);
     for(auto [address,mask]:restore) G<uint8_t>(address)=mask;
+    if(skipPickups && combatTrace && manager) {
+        unsigned active=0;
+        for(unsigned i=0;i<64;++i) active+=G<uint8_t>(manager+0x5804+i)==1;
+        combatLog("arena filtered %u campaign pickups, %u active slots\n",unsigned(restore.size()),active);
+    }
 }
 // The USA pickup manager has 64 slots. Slot order can differ across peers.
 static uint32_t PickupKey(uint32_t item) {
