@@ -31,9 +31,9 @@ def receivers(parts,image):
         charts.setdefault(lm,[]).append((i,a))
     for lm,items in charts.items():
         h,w=image(lm).shape[:2]
-        xyz=np.concatenate([a.points[a.faces] for _,a in items])
-        uv=np.concatenate([a.uv[a.faces,2:] for _,a in items])*[w,h]-.5
-        owner=np.repeat([i for i,_ in items],[len(a.faces) for _,a in items])
+        xyz=np.concatenate([a.points[a.original_faces] for _,a in items])
+        uv=np.concatenate([a.uv[a.original_faces,2:] for _,a in items])*[w,h]-.5
+        owner=np.repeat([i for i,_ in items],[len(a.original_faces) for _,a in items])
         finite=np.isfinite(uv).all((1,2))
         uv[~finite]=0
         low=np.clip(np.ceil(uv.min(1)-1.45),0,[w,h]).astype(int)
@@ -196,12 +196,16 @@ def relight(parts,image,cache,sun):
         if not copy and not a.hidden and np.array_equal(a.transform,np.eye(4)):
             stationary[i]=True
             fixed.append(a.points[a.faces])
+            if a.removed:
+                cut=a.points[a.original_faces[sorted(a.removed)]]
+                removed.append(cut)
+                bounds.append((cut.min((0,1)),cut.max((0,1))))
             continue
         if not a.hidden and (getattr(a,'override',None) or getattr(a,'material',(None,None))[1]):
             moved.append(i)
         for dest,pts in ((removed,None if copy else a.points),(added,None if a.hidden else a.vertices())):
             if pts is None:continue
-            dest.append(pts[a.faces])
+            dest.append(pts[a.original_faces if dest is removed else a.faces])
             bounds.append((pts.min(0),pts.max(0)))
     if not bounds or not fixed:return {},{}
     static=scene(fixed)

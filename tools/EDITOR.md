@@ -14,6 +14,10 @@ Projects are editor files. Experimental Unit copy writes a separate binary for o
 
 Shift+D duplicates in place and selects the copies. Press G to move them. Ctrl+C copies the current selection and Ctrl+V places copies ahead of the camera. The clipboard stays within this editor window. X or Delete removes objects. Ctrl+Z undoes deletion. H hides and Alt+H reveals hidden objects only.
 
+Select one wall mesh, prop or glass pane and click **Edit triangles**. Click a triangle to select it. Shift-click toggles additional faces. Press X or Delete to remove the orange faces. Esc or Enter returns to object mode. Keep at least one triangle, or exit triangle mode to delete the entire object.
+
+Cuts affect only that placement, even with **Apply to matching props** checked. Ctrl+Z and Ctrl+Shift+Z undo and redo cuts on that mesh while editing. **Restore all** restores the selected mesh’s original triangles, including after reopening the project. Projects and Versus layouts store the removed triangle IDs. OBJ exports omit those faces. This changes visual geometry only. Collision stays intact and Unit copy rejects triangle edits.
+
 Open Object library to browse placed props from all missions. Double-click a thumbnail to add it ahead of the camera. Added and deleted objects are supported by projects and OBJ exports only.
 
 Textures displays decoded static materials. Original lighting multiplies those textures by the original baked lightmaps. Props use mesh UVs. Unresolved textures are left unassigned. Enable Apply to matching props in area to update every placement of the same resource. Select an object and use the Texture dropdown to override the match in your project. Cross-area copies match textures by name when available. The Glass layer shows breakable panes individually. Turn it off to select through windows. Edited glass requires a project or OBJ export.

@@ -42,10 +42,28 @@ class Part:
     def __init__(self,name,kind,points,faces,source=None):
         self.name,self.kind,self.source=name,kind,source
         self.points=np.ascontiguousarray(points@BASIS,dtype='f')
-        self.faces=np.asarray(faces,dtype='i')
+        # Resource instances can share their source indices. Never edit the
+        # shared buffer in place, including on duplicates and undo.
+        self.original_faces=np.asarray(faces,dtype='i')
+        self.faces=self.original_faces
+        self.removed=frozenset()
         self.origin=(self.points.min(0)+self.points.max(0))*.5
         self.transform=np.eye(4)
         self.hidden=False
+    def editable(self):
+        return self.kind in ('Structure','Props','Glass') and len(self.original_faces)>1
+
+    def set_removed(self,indices):
+        if not isinstance(indices,(list,frozenset)) or any(
+                type(j) is not int or not 0<=j<len(self.original_faces) for j in indices):
+            raise ValueError('Invalid triangle IDs for '+self.name)
+        removed=frozenset(indices)
+        if removed and (not self.editable() or len(removed)>=len(self.original_faces)):
+            raise ValueError('Keep at least one triangle on an editable mesh')
+        if removed==self.removed:return
+        self.removed=removed
+        self.faces=np.delete(self.original_faces,sorted(removed),axis=0) if removed else self.original_faces
+
     def vertices(self):
         return (self.points-self.origin)@self.transform[:3,:3].T+self.origin+self.transform[:3,3]
     def center(self):
@@ -219,6 +237,8 @@ def unit_copy(path,parts):
     for a in parts:
         if a.kind in ("Versus","Campaign"):continue
         if a.name.startswith('Copy ') and a.hidden==2:continue
+        if a.removed:
+            raise ValueError('Triangle edits are local to each object. Use Save As or OBJ to keep them.')
         if a.name.startswith('Copy ') or a.hidden==2:
             raise ValueError('Added and deleted objects require Save As or OBJ.')
         if a.hidden:

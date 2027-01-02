@@ -45,6 +45,8 @@ class View(QOpenGLWidget):
         self.undo=[];self.redo=[];self.keys=set();self.fly=False;self.drag=None
         from lighting import Preview
         self.preview=Preview()
+        self.edit_mesh=None
+        self.face_ids=set()
         self.bake_revision=0
         self.bake_job=None
         self.bake_timer=QTimer(self)
@@ -62,6 +64,7 @@ class View(QOpenGLWidget):
     def set_parts(self,parts):
         self.invalidate_job()
         self.wire_objects.clear()
+        self.edit_mesh=None;self.face_ids.clear()
         self.parts=parts;self.selected.clear();self.undo.clear();self.redo.clear()
         self.mode='';self.axis=None;self.flyoff();self.build()
     def build(self):
@@ -88,10 +91,41 @@ class View(QOpenGLWidget):
         light=.42+.49*np.abs(n@np.array([.37,-.46,.81],dtype='f'))+.08*np.abs(n[:,2])
         colors=self.base.copy()
         for i in self.selected:
-            if i in self.spans:colors[self.spans[i]]=[1,.56,.14]
+            if i in self.spans and i!=self.edit_mesh:colors[self.spans[i]]=[1,.56,.14]
         self.colors=np.repeat(colors*light[:,None],3,axis=0).astype('f')
     def select(self,ids):
-        self.selected=set(ids);self.shade();self.changed.emit();self.update()
+        self.selected=set(ids)
+        if self.edit_mesh is not None and self.selected!={self.edit_mesh}:
+            self.edit_mesh=None;self.face_ids.clear()
+        self.shade();self.changed.emit();self.update()
+
+    def toggle_triangles(self):
+        if self.mode or self.fly or len(self.selected)!=1:return
+        i=next(iter(self.selected))
+        if i not in self.spans or not self.parts[i].editable():return
+        self.edit_mesh=i if self.edit_mesh is None else None
+        self.face_ids.clear()
+        self.gizmo=[]
+        self.select([i]);self.setFocus()
+
+    def cut_triangles(self,reset=False):
+        if self.edit_mesh is None or self.mode or self.fly:return
+        i=self.edit_mesh
+        part=self.parts[i]
+        if reset:
+            removed=frozenset()
+        else:
+            if not self.face_ids or len(self.face_ids)>=len(part.faces):return
+            # Picking uses the compact draw buffer. Persist original IDs
+            # so consecutive cuts still refer to the same source triangles.
+            active=np.delete(np.arange(len(part.original_faces)),sorted(part.removed))
+            removed=part.removed.union(active[sorted(self.face_ids)].tolist())
+        if removed==part.removed:return
+        old=self.state()
+        part.set_removed(removed)
+        self.face_ids.clear()
+        self.build();self.record(old);self.setFocus()
+
     def paintGL(self):
         gl.glClearColor(.099,.12,.15,1);gl.glClear(gl.GL_COLOR_BUFFER_BIT|gl.GL_DEPTH_BUFFER_BIT)
         if not self.parts:return
@@ -149,6 +183,15 @@ class View(QOpenGLWidget):
             if i in self.spans:
                 sl=self.spans[i];gl.glDrawArrays(gl.GL_TRIANGLES,sl.start*3,(sl.stop-sl.start)*3)
         gl.glDisable(gl.GL_POLYGON_OFFSET_LINE);gl.glPolygonMode(gl.GL_FRONT_AND_BACK,gl.GL_FILL)
+        if self.edit_mesh in self.spans and self.face_ids:
+            sl=self.spans[self.edit_mesh]
+            faces=np.asarray(sorted(self.face_ids),dtype='uint32')+sl.start
+            indices=(faces[:,None]*3+np.arange(3,dtype='uint32')).ravel()
+            gl.glEnable(gl.GL_POLYGON_OFFSET_FILL);gl.glPolygonOffset(-2,-2)
+            gl.glEnable(gl.GL_BLEND);gl.glBlendFunc(gl.GL_SRC_ALPHA,gl.GL_ONE_MINUS_SRC_ALPHA)
+            gl.glColor4f(1,.32,.03,.76)
+            gl.glDrawElements(gl.GL_TRIANGLES,len(indices),gl.GL_UNSIGNED_INT,indices)
+            gl.glDisable(gl.GL_BLEND);gl.glDisable(gl.GL_POLYGON_OFFSET_FILL)
         gl.glDisableClientState(gl.GL_VERTEX_ARRAY);gl.glDisable(gl.GL_DEPTH_TEST)
         self.overlay.update()
     def resizeEvent(self,e):
@@ -160,12 +203,17 @@ class View(QOpenGLWidget):
         p.setPen(QColor('#e9f0f7'))
         text='Fly   •   WASD   Q/E   Shift fast   Enter finish' if self.fly else 'Perspective   /   '+str(len(self.selected))+' selected'
         if self.mode:text={'G':'Move','R':'Rotate','S':'Scale'}[self.mode]+'   /   '+('XYZ'[self.axis] if self.axis is not None else 'Free')+'    Enter apply    Esc cancel'
-        p.fillRect(12,12,330 if self.mode or self.fly else 182,28,QColor(22,26,34,223));p.drawText(24,31,text)
+        if self.edit_mesh is not None and not self.fly:
+            count=len(self.face_ids)
+            text=f'Triangles   /   {count} selected     Shift + click   Multi-select     X   Remove     Esc   Done'
+            if count==len(self.parts[self.edit_mesh].faces):
+                text='Keep at least one triangle. Exit with Esc to delete the whole object.'
+        p.fillRect(12,12,p.fontMetrics().horizontalAdvance(text)+24,28,QColor(22,26,34,223));p.drawText(24,31,text)
         if self.preview.mode==3 and self.bake_timer.isActive():
             p.fillRect(12,44,182,28,QColor(22,26,34,223))
             p.drawText(24,63,'Updating shadows...')
         self.gizmo=[]
-        if self.selected and not self.fly:
+        if self.selected and not self.fly and self.edit_mesh is None:
             c=self.pivot()-self.pos; depth=f@c
             if depth>.03:
                 sc=self.height()/(2*math.tan(math.radians(33))*depth)
@@ -226,8 +274,8 @@ class View(QOpenGLWidget):
         pivot=self.pivot()
         self.dist=max(1.,max(np.linalg.norm(self.parts[i].vertices()-pivot,axis=1).max() for i in self.selected)*2.6)
         self.pos=self.pivot()-self.basis()[0]*self.dist;self.update()
-    def pick(self,p,geometry=False):
-        if not geometry:
+    def pick(self,p,geometry=False,triangle=False):
+        if not geometry and not triangle:
             for x,y,size,i in getattr(self,'labels',[]):
                 if i in self.markers and abs(p.x()-x)<size/2 and y-18<=p.y()<=y+3:return i
         f,r,u=self.basis()
@@ -241,8 +289,8 @@ class View(QOpenGLWidget):
             x=dot(offset,h)/det;y=(q@ray)/det;t=dot(g,q)/det
             valid=(np.abs(det)>1e-8)&(x>=0)&(y>=0)&(x+y<=1)&(t>.025)
         for i in self.markers:
-            if geometry or np.linalg.norm(self.parts[i].center()-self.pos)<.9:valid[self.spans[i]]=False
-        if self.wire and not geometry:
+            if triangle or geometry or np.linalg.norm(self.parts[i].center()-self.pos)<.9:valid[self.spans[i]]=False
+        if self.wire and not geometry and not triangle:
             # Only an edge should stop the ray in global wireframe.
             hits=np.flatnonzero(valid)
             if len(hits):
@@ -255,13 +303,19 @@ class View(QOpenGLWidget):
                 frac=np.clip(-(edges*screen).sum(2)/np.maximum((edges*edges).sum(2),1e-9),0,1)
                 valid[hits]=np.min(np.linalg.norm(screen+frac[:,:,None]*edges,axis=2),axis=1)<=4
         else:
-            for i in self.wire_objects.intersection(self.spans):valid[self.spans[i]]=False
+            for i in self.wire_objects.intersection(self.spans):
+                if not triangle or i!=self.edit_mesh:valid[self.spans[i]]=False
         if not valid.any():return None
         j=np.where(valid,t,np.inf).argmin()
+        if triangle:
+            # Respect nearer visible geometry, even if it is another
+            # placement of the same asset. Never select through a wall.
+            if self.edit_mesh is None or self.ids[j]!=self.edit_mesh:return None
+            return int(j-self.spans[self.edit_mesh].start)
         self.dist=float(t[j])
         return int(self.ids[j])
     def insert(self,objects,delta=None):
-        if self.fly or self.mode or not objects:return
+        if self.fly or self.mode or self.edit_mesh is not None or not objects:return
         import copy,uuid
         self.selected=set()
         for obj in objects:
@@ -282,7 +336,7 @@ class View(QOpenGLWidget):
             self.parts.append(a)
         if not self.selected:return
         self.build();self.select(self.selected);self.setFocus()
-        old={i:(self.parts[i].transform.copy(),2) for i in self.selected}
+        old={i:(self.parts[i].transform.copy(),2,self.parts[i].removed) for i in self.selected}
         self.record(old)
     def copy_selected(self):
         import copy
@@ -297,14 +351,20 @@ class View(QOpenGLWidget):
     def duplicate(self):
         self.insert([self.parts[i] for i in sorted(self.selected)])
     def delete_selected(self):
+        if self.edit_mesh is not None:
+            self.cut_triangles()
+            return
         if self.mode or self.fly or not self.selected:return
         old=self.state()
         for i in self.selected:self.parts[i].hidden=2
         self.record(old);self.build();self.select([])
     def state(self):
-        return {i:(self.parts[i].transform.copy(),self.parts[i].hidden) for i in self.selected}
+        return {i:(self.parts[i].transform.copy(),self.parts[i].hidden,self.parts[i].removed) for i in self.selected}
     def restore(self,states):
-        for i,(m,h) in states.items():self.parts[i].transform=m.copy();self.parts[i].hidden=h
+        self.face_ids.clear()
+        for i,(m,h,removed) in states.items():
+            self.parts[i].transform=m.copy();self.parts[i].hidden=h
+            self.parts[i].set_removed(removed)
         self.build();self.select(i for i in states if i in self.spans)
         self.refresh_contacts(states)
     def invalidate_job(self):
@@ -365,9 +425,13 @@ class View(QOpenGLWidget):
         if self.mode:return
         src,dst=(self.redo,self.undo) if redo else (self.undo,self.redo)
         if not src:return
+        if self.edit_mesh is not None:
+            before,after=src[-1]
+            i=self.edit_mesh
+            if set(before)!={i} or before[i][2]==after[i][2]:return
         pair=src.pop();dst.append(pair);self.restore(pair[int(redo)])
     def begin(self,mode,p,axis=None):
-        if not self.selected:return
+        if self.edit_mesh is not None or not self.selected:return
         self.mode=mode;self.axis=axis;self.anchor=p;self.old=self.state();self.center=self.pivot()
         self.update()
     def finish(self,cancel=False):
@@ -395,7 +459,7 @@ class View(QOpenGLWidget):
         else:
             factor=math.exp(np.clip((dx+dy)*.005,-4,4))
             rot=np.eye(3)*factor if axis is None else np.eye(3)+(factor-1)*np.outer(axis,axis)
-        for i,(m,h) in self.old.items():
+        for i,(m,h,_) in self.old.items():
             a=self.parts[i];a.transform[:3,:3]=rot@m[:3,:3]
             a.transform[:3,3]=self.center+rot@(a.origin+m[:3,3]-self.center)+delta-a.origin
             self.xyz[self.spans[i]]=a.vertices()[a.faces]
@@ -420,6 +484,12 @@ class View(QOpenGLWidget):
         if self.mode:self.finish(e.button()==R);return
         if e.button()==M:self.drag='pan' if e.modifiers()&Qt.ShiftModifier else 'orbit';self.prev=p;return
         if e.button()!=L:return
+        if self.edit_mesh is not None:
+            face=self.pick(p,triangle=True)
+            if e.modifiers()&Qt.ShiftModifier:
+                if face is not None:self.face_ids.symmetric_difference_update({face})
+            else:self.face_ids=set() if face is None else {face}
+            self.changed.emit();self.update();return
         for i,pt in enumerate(self.gizmo):
             if (pt-p).manhattanLength()<15:self.begin('G',p,i);self.drag='gizmo';return
         idx=self.pick(p)
@@ -481,6 +551,14 @@ class View(QOpenGLWidget):
             if key in (88,89,90):
                 self.axis=key-88;self.move(self.mapFromGlobal(QCursor.pos()),mods)
             return
+        if self.edit_mesh is not None:
+            if key in (K.Key_Escape,K.Key_Return,K.Key_Enter):
+                if not e.isAutoRepeat():self.toggle_triangles()
+                return
+            if key in (K.Key_Delete,K.Key_X):
+                if not e.isAutoRepeat():self.cut_triangles()
+                return
+            if key not in (K.Key_Z,K.Key_F,K.Key_Period,K.Key_AsciiTilde,K.Key_QuoteLeft):return
         if key in (K.Key_AsciiTilde,K.Key_QuoteLeft) or (key==K.Key_F and mods&Qt.ShiftModifier):
             self.startcam=self.pos.copy(),self.yaw,self.pitch
             self.fly=True;self.setCursor(Qt.BlankCursor);QCursor.setPos(self.mapToGlobal(self.rect().center()))
@@ -608,8 +686,14 @@ class Editor(QMainWindow):
         tools.addWidget(button('Frame   F',self.view.frame));tools.addWidget(button('Fly',self.fly))
         col.addWidget(button('Object library    /    All missions',self.library))
         ops=QHBoxLayout();col.addLayout(ops)
-        ops.addWidget(button('Duplicate  Shift+D',self.view.duplicate))
-        ops.addWidget(button('Delete  X',self.view.delete_selected))
+        self.duplicate_button=button('Duplicate  Shift+D',self.view.duplicate)
+        self.delete_button=button('Delete  X',self.view.delete_selected)
+        self.restore_faces=button('Restore all',lambda:self.view.cut_triangles(True))
+        self.restore_faces.setToolTip('Restore removed triangles on this object only')
+        ops.addWidget(self.duplicate_button);ops.addWidget(self.restore_faces);ops.addWidget(self.delete_button)
+        self.triangles=button('Edit triangles',self.view.toggle_triangles)
+        self.triangles.setToolTip('Select a single mesh. Click faces and press X to remove them from this placement.')
+        col.addWidget(self.triangles)
         section('SCENE')
         self.filter=QLineEdit();self.filter.setPlaceholderText("Filter objects…");col.addWidget(self.filter)
         self.filter.textChanged.connect(self.refresh)
@@ -659,7 +743,7 @@ class Editor(QMainWindow):
             v.build();v.select([]);v.setFocus()
     def add_marker(self):
         v=self.view
-        if v.mode or v.fly:return
+        if v.mode or v.fly or v.edit_mesh is not None:return
         category=self.spawn.currentText()
         label=self.weapon.currentText() if category=='Weapon' else category
         hit=v.pick(v.rect().center(),True)
@@ -736,6 +820,8 @@ class Editor(QMainWindow):
                             a.uv=np.asarray(t['uv'],dtype='f')
                             if a.uv.shape!=(len(points),4):raise ValueError('Invalid texture coordinates')
                         parts.append(a);by_name[name]=a
+                    if 'removed_triangles' in t:
+                        by_name[name].set_removed(t['removed_triangles'])
                     by_name[name].override=t.get('override')
                     by_name[name].transform=mat;by_name[name].hidden=int(t['hidden'])
             for a in parts:
@@ -770,7 +856,7 @@ class Editor(QMainWindow):
             QMessageBox.warning(self,'Cannot open map',str(ex));return
         QApplication.restoreOverrideCursor()
     def library(self):
-        if self.view.mode or self.view.fly:return
+        if self.view.mode or self.view.fly or self.view.edit_mesh is not None:return
         from library_ui import Library
         if not hasattr(self,'browser'):self.browser=Library(self)
         self.browser.exec()
@@ -835,6 +921,18 @@ class Editor(QMainWindow):
             visit(branch,key,0,self.bykey[key])
     def selection(self):
         v=self.view
+        editing=v.edit_mesh is not None
+        mesh=v.parts[next(iter(v.selected))] if len(v.selected)==1 else None
+        self.triangles.setEnabled(mesh is not None and mesh.editable())
+        self.triangles.setText('Done editing   Esc' if editing else 'Edit triangles')
+        self.duplicate_button.setVisible(not editing)
+        self.restore_faces.setVisible(editing)
+        self.restore_faces.setEnabled(editing and bool(mesh.removed))
+        self.delete_button.setText('Remove faces  X' if editing else 'Delete  X')
+        self.delete_button.setEnabled(0<len(v.face_ids)<len(mesh.faces) if editing else bool(v.selected))
+        self.list.setEnabled(not editing)
+        self.match.setEnabled(not editing)
+        self.place.setEnabled(not editing)
         self.scene_wire.setChecked(v.wire)
         targets=v.selected-v.markers
         self.obj_wire.setEnabled(bool(targets))
@@ -854,17 +952,18 @@ class Editor(QMainWindow):
         self.list.blockSignals(False)
         target=v.parts[next(iter(v.selected))] if v.selected else None
         self.script_tree(target)
-        self.materials.setEnabled(hasattr(target,'uv'))
+        self.materials.setEnabled(not editing and hasattr(target,'uv'))
         self.materials.setCurrentIndex(max(0,self.materials.findData(getattr(target,'override',None))))
         pos=v.pivot() if v.selected else (0,0,0)
         for i,w in enumerate(self.xyz):
-            w.setEnabled(bool(v.selected));w.setValue(float(pos[i]))
+            w.setEnabled(not editing and bool(v.selected));w.setValue(float(pos[i]))
         name=self.file.stem if self.file else 'Untitled'
         self.setWindowTitle(f"{name}   •   BLACK Map Editor")
         self.status.setText(f"   {MISSIONS[int(self.source.parent.name[-2:])]}    /    {self.source.stem}      •      {len(v.spans):,} objects      •      {len(v.xyz):,} triangles      •      {name}     |     Local project")
     def apply_coord(self,j):
         v=self.view
         if not v.selected:return
+        if v.edit_mesh is not None:return
         diff=self.xyz[j].value()-v.pivot()[j]
         if abs(diff)<.00051:return
         old=v.state()
@@ -875,9 +974,10 @@ class Editor(QMainWindow):
         for a in self.view.parts:
             added=a.name.startswith('Copy ')
             if added and a.hidden==2:continue
-            if not added and not a.hidden and not getattr(a,"override",None) and np.array_equal(a.transform,IDENTITY):continue
+            if not added and not a.hidden and not a.removed and not getattr(a,"override",None) and np.array_equal(a.transform,IDENTITY):continue
             entry=dict(matrix=a.transform.tolist(),hidden=a.hidden)
-            if added:entry.update(kind=a.kind,points=a.points.tolist(),faces=a.faces.tolist())
+            if a.removed:entry['removed_triangles']=sorted(a.removed)
+            if added:entry.update(kind=a.kind,points=a.points.tolist(),faces=a.original_faces.tolist())
             if added and hasattr(a,'resource_id'):entry['resource_id']=a.resource_id
             if added and hasattr(a,'category'):entry.update(category=a.category,label=a.label,origin=a.origin.tolist())
             if added and hasattr(a,'material'):entry.update(material=a.material,uv=a.uv.tolist())
@@ -922,6 +1022,9 @@ class Editor(QMainWindow):
         self.load(path,data,Path(name))
     def unit_export(self):
         if self.view.mode:return
+        if any(a.removed and a.hidden!=2 for a in self.view.parts):
+            QMessageBox.warning(self,'Triangle edits','Save the project or export OBJ. Unit copy cannot store per-object triangle edits.')
+            return
         if QMessageBox.question(self,'Experimental unit copy',
                 'Export prop placements and visible geometry? Static collision, culling and lighting will remain at their original positions. This file is for offline tests only.')!=QMessageBox.Yes:return
         folder=QFileDialog.getExistingDirectory(self,'Select an empty output folder',str(MAPS))
@@ -964,6 +1067,7 @@ def start():
     QLabel#status{background:#12161b;color:#99afc5;padding:6px}
     QComboBox,QPushButton,QDoubleSpinBox,QLineEdit{border:1px solid #384252;background:#2b323e;border-radius:4px;padding:6px 9px}
     QPushButton:hover{background:#414c5f}
+    QPushButton:disabled{color:#798494;background:#252a33}
     QPushButton#accent{background:#efa84c;color:#171a1f;font-weight:bold}
     QListWidget{border:1px solid #354051;border-radius:4px}
     QListWidget::item{padding:4px 9px}

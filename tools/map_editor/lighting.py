@@ -76,8 +76,9 @@ class Preview:
             # valid sources of illumination for newly placed geometry.
             if a.hidden or not np.array_equal(a.transform,np.eye(4)):continue
             x,y=np.clip(a.uv[:,2:]*[im.shape[1],im.shape[0]],0,[im.shape[1]-1,im.shape[0]-1]).astype(int).T
-            samples.append(a.points)
-            rgb.append(im[y,x])
+            used=np.unique(a.faces) if a.removed else slice(None)
+            samples.append(a.points[used])
+            rgb.append(im[y[used],x[used]])
         if not count:raise ValueError('No original lightmap samples in this area')
         result={}
         if samples:
@@ -93,7 +94,7 @@ class Preview:
                 if i in corners:
                     visibility,incident=corners[i]
                     color=np.clip(incident+visibility*color*(.2 if sun else 1.),0,1)
-                result[i]=(a.transform.copy(),color)
+                result[i]=(a.transform.copy(),color,a.removed)
         for key in list(self.gpu):
             if isinstance(key,tuple):self.release.append(self.gpu.pop(key))
         self.shadow_maps=maps
@@ -110,12 +111,12 @@ class Preview:
             a=v.parts[i]
             if hasattr(a,'category') or i in v.wire_objects:continue
             mat=getattr(a,'material',(None,None))
-            changed=i in self.baked and np.array_equal(self.baked[i][0],a.transform)
+            # A background bake can still describe the mesh before a cut.
+            changed=(i in self.baked and self.baked[i][2]==a.removed and
+                     np.array_equal(self.baked[i][0],a.transform))
             mat=(a.kind=='Glass',mat[0],getattr(a,'override',None) or mat[1],changed)
             if hasattr(a,'uv'):uv[sl]=a.uv[a.faces]
-            if i in self.baked:
-                m,rgb=self.baked[i]
-                if np.array_equal(m,a.transform) and mat[2]:self.lit[sl]*=rgb
+            if changed and mat[2]:self.lit[sl]*=self.baked[i][1]
             batches.setdefault(mat,[]).append(np.arange(3*sl.start,3*sl.stop,dtype='uint32'))
         self.groups={key:np.concatenate(ix) for key,ix in batches.items()}
         self.uv=[np.ascontiguousarray(uv[:,:,:2]),np.ascontiguousarray(uv[:,:,2:])]
