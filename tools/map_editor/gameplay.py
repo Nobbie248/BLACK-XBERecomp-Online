@@ -97,6 +97,8 @@ def layout(v):
     items=[]
     for a in v.parts:
         if a.kind!='Versus' or a.hidden:continue
+        if a.collision_removed and len(a.collision_removed)==len(a.original_faces):continue
         items.append(dict(id=a.name,kind=a.category,label=a.label,position=a.center().tolist(),
                           basis=a.transform[:3,:3].tolist()))
+        if a.collision_removed:items[-1]["collision_removed"]=sorted(a.collision_removed)
     return items

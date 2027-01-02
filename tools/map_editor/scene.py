@@ -1,11 +1,13 @@
 """Read BLACK USA unit meshes. All transforms in the editor use Z up."""
 from pathlib import Path
+import os
 import struct
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 LEVELS = ROOT / "assets" / "levels"
-MAPS = ROOT / "out" / "maps"
+LEGACY_MAPS = ROOT / "out" / "maps"
+MAPS = Path(os.environ["LOCALAPPDATA"]) / "BlackCoopBuild" / "Maps" if os.getenv("LOCALAPPDATA") else LEGACY_MAPS
 MISSIONS = {0:"Veblensk",1:"Treneska",5:"Naszran Town",3:"Foundry",4:"Asylum",6:"Dockyard",7:"Bridge",8:"Gulag"}
 BASIS = np.array([[-1.,0,0],[0,0,1],[0,1,0]])
 def u(b,i):
@@ -38,6 +40,9 @@ def groups(f):
         index.setdefault(find(k),[]).append(j)
     return index.values()
 
+# The Veblensk streetlamp beam is a translucent effect, never solid.
+BEAM='007cb9a8d773405b'
+
 class Part:
     def __init__(self,name,kind,points,faces,source=None):
         self.name,self.kind,self.source=name,kind,source
@@ -47,11 +52,17 @@ class Part:
         self.original_faces=np.asarray(faces,dtype='i')
         self.faces=self.original_faces
         self.removed=frozenset()
+        # Original triangle IDs survive cuts. Copies can share these immutable
+        # edits until a user changes one placement.
+        self.flipped=frozenset()
+        self.uv_edits=()
+        self.collision_removed=frozenset()
+        self.collision_offset=None
         self.origin=(self.points.min(0)+self.points.max(0))*.5
         self.transform=np.eye(4)
         self.hidden=False
     def editable(self):
-        return self.kind in ('Structure','Props','Glass') and len(self.original_faces)>1
+        return self.kind in ('Structure','Props','Glass') and len(self.original_faces)>0
 
     def set_removed(self,indices):
         if not isinstance(indices,(list,frozenset)) or any(
@@ -62,10 +73,133 @@ class Part:
             raise ValueError('Keep at least one triangle on an editable mesh')
         if removed==self.removed:return
         self.removed=removed
-        self.faces=np.delete(self.original_faces,sorted(removed),axis=0) if removed else self.original_faces
+        self.refresh_faces()
 
-    def vertices(self):
-        return (self.points-self.origin)@self.transform[:3,:3].T+self.origin+self.transform[:3,3]
+    def active_rows(self):
+        return np.delete(np.arange(len(self.original_faces)),sorted(self.removed))
+
+    def refresh_faces(self):
+        faces=self.original_faces
+        if self.flipped:
+            faces=faces.copy()
+            rows=sorted(self.flipped)
+            faces[rows]=faces[rows,::-1]
+        self.faces=faces[self.active_rows()] if self.removed else faces
+
+    def load_surface_edits(self,entry):
+        flip=entry.get('flipped',[])
+        uv=entry.get('face_uv',[])
+        if not flip and not uv:return
+        def valid(j):return type(j) is int and 0<=j<len(self.original_faces)
+        if not self.editable() or not isinstance(flip,list) or not all(map(valid,flip)):
+            raise ValueError('Invalid flipped face IDs')
+        if not isinstance(uv,list) or (uv and not hasattr(self,'uv')):
+            raise ValueError('Missing texture coordinates')
+        edits={}
+        for item in uv:
+            if not isinstance(item,list) or len(item)!=7 or not valid(item[0]):
+                raise ValueError('Invalid UV face')
+            coords=np.asarray(item[1:],float)
+            if coords.shape!=(6,) or not np.isfinite(coords).all() or np.max(abs(coords))>1e6:
+                raise ValueError('Invalid UV coordinates')
+            edits[item[0]]=tuple(coords)
+        self.flipped=frozenset(flip)
+        self.uv_edits=tuple(sorted(edits.items()))
+        self.refresh_faces()
+
+    def mirror(self,rows,axis):
+        # One shared mirror plane keeps texture seams aligned across selections.
+        # Store diffuse UVs in source vertex order, independently of winding.
+        edits=dict(self.uv_edits)
+        original=self.uv[self.original_faces[rows],:2]
+        coords=original.astype(float)
+        for k,i in enumerate(rows):
+            if i in edits:coords[k]=np.reshape(edits[i],(3,2))
+        values=coords[:,:,axis]
+        values[:]=values.min()+values.max()-values
+        for i,uv,base in zip(rows,coords,original):
+            if np.allclose(uv,base,rtol=0,atol=1e-8):edits.pop(int(i),None)
+            else:edits[int(i)]=tuple(uv.ravel())
+        self.uv_edits=tuple(sorted(edits.items()))
+
+    def face_uv(self):
+        uv=self.uv[self.faces]
+        if self.uv_edits:
+            rows={j:k for k,j in enumerate(self.active_rows())}
+            for i,coords in self.uv_edits:
+                if i not in rows:continue
+                xy=np.reshape(coords,(3,2))
+                uv[rows[i],:,:2]=xy[::-1] if i in self.flipped else xy
+        return uv
+
+    def as_collision(self):
+        # Freeze the visible, transformed surface. Ignore independent offsets
+        # on the old collider and never share editable data with the drawing.
+        points=self.vertices().astype('f')
+        a,b,c=points[self.faces].transpose(1,0,2)
+        valid=np.linalg.norm(np.cross(b-a,c-a),axis=1)>1e-8
+        if not valid.any():raise ValueError(self.name+' has no usable triangles')
+        ids,faces=np.unique(self.faces[valid],return_inverse=True)
+        obj=Part('Collision','Collision',points[ids]@BASIS,faces.reshape(-1,3))
+        obj.collision_source='Collision'
+        obj.collision_tags=np.zeros(len(obj.faces),dtype=np.uint32)
+        return obj
+
+    def collision_type(self):
+        if self.kind=='Collision':return getattr(self,'collision_source','Collision')
+        if self.kind=='Versus':
+            return self.category if self.category in ('Blocker','Kill volume') else None
+        if self.kind in ('Structure','Props','Glass','Collision') and getattr(self,'resource_id',None)!=BEAM:
+            return self.kind
+        return None
+
+    def copy_collider(self,rows):
+        """Snapshot just the chosen source faces in their current world pose."""
+        if self.kind=='Versus':
+            # Volume coordinates and original face IDs are significant to layout export.
+            import copy
+            result=copy.copy(self)
+            result.transform=self.transform.copy()
+            result.set_collision_removed(sorted(set(range(len(self.original_faces)))-set(rows)))
+            return result
+        vertices,indices=np.unique(self.original_faces[rows].ravel(),return_inverse=True)
+        result=Part('Collision copy','Collision',self.vertices(True)[vertices]@BASIS,indices.reshape(-1,3))
+        result.collision_source=self.collision_type()
+        if hasattr(self,'collision_tags'):result.collision_tags=self.collision_tags[rows].copy()
+        return result
+
+    def set_collision_removed(self,ids):
+        if (not self.collision_type() or not isinstance(ids,(list,frozenset)) or
+                any(type(j) is not int or not 0<=j<len(self.original_faces) for j in ids)):
+            raise ValueError('Invalid collision triangles for '+self.name)
+        removed=frozenset(ids)
+        if self.collision_type()=='Kill volume' and removed and len(removed)!=len(self.original_faces):
+            raise ValueError('A kill volume must remain a closed box')
+        self.collision_removed=removed
+
+    def collider_ids(self,removed=False,tag=None):
+        ids=np.arange(len(self.original_faces))
+        if self.removed:ids=np.delete(ids,sorted(self.removed))
+        if removed and not self.collision_removed:return ids[:0]
+        if self.collision_removed:
+            ids=ids[np.isin(ids,list(self.collision_removed),invert=not removed)]
+        if tag is not None:
+            ids=ids[self.collision_tags[ids]==tag] if hasattr(self,'collision_tags') else ids[:0]
+        return ids
+
+    def pose(self,collision=False):
+        if collision and self.collision_offset is not None:return self.transform@self.collision_offset
+        return self.transform
+
+    def set_pose(self,matrix,collision=False):
+        if collision and self.kind in ('Structure','Glass','Props'):
+            # A local offset follows future object moves. Never move the rendered mesh.
+            self.collision_offset=None if np.allclose(matrix,self.transform,rtol=0,atol=1e-9) else np.linalg.solve(self.transform,matrix)
+        else:self.transform=matrix
+
+    def vertices(self,collision=False):
+        m=self.pose(collision)
+        return (self.points-self.origin)@m[:3,:3].T+self.origin+m[:3,3]
     def center(self):
         return self.origin+self.transform[:3,3]
 
@@ -103,6 +237,7 @@ def structure(b,end):
             ix,tri=np.unique(f[rows].ravel(),return_inverse=True)
             a=Part(f"Surface {off:06X}.{k:03}","Structure",v[ix],tri.reshape(-1,3),
                    (off,start+stride*ix))
+            a.source_rows=np.asarray(rows)
             if stride==28 and shader==1:
                 a.material=tuple(first-16+d for d in struct.unpack_from('<ii',b,first-12))
                 a.uv=np.ndarray((count,4),'<f4',b,start+12,(stride,4))[ix]
@@ -121,6 +256,7 @@ def collision(b,o):
     v=np.ndarray((nv,3),'<f4',b,o+u(b,o+56),(16,4))
     f=np.ndarray((nf,3),'<u4',b,o+u(b,o+52),(16,4))
     if f.max()>=nv:return
+    tags=np.ndarray(nf,'<u4',b,o+u(b,o+52)+12,(16,))
     # Group neighbouring faces by plane so floors and walls can move separately.
     normals=np.cross(v[f[:,1]]-v[f[:,0]],v[f[:,2]]-v[f[:,0]])
     normals/=np.maximum(np.linalg.norm(normals,axis=1,keepdims=True),1e-9)
@@ -131,9 +267,14 @@ def collision(b,o):
     for rows in cells.values():
         ids,tri=np.unique(f[rows].ravel(),return_inverse=True)
         tri=tri.reshape(-1,3)
+        face_tags=tags[rows]
+        face_ids=np.asarray(rows)
         for group in groups(tri):
             ix,faces=np.unique(tri[group].ravel(),return_inverse=True)
-            yield Part(f"Collision {k:05}","Collision",v[ids[ix]],faces.reshape(-1,3))
+            part=Part(f"Collision {k:05}","Collision",v[ids[ix]],faces.reshape(-1,3))
+            part.collision_tags=face_tags[group]
+            part.source_rows=face_ids[group]
+            yield part
             k+=1
 
 def resource(b,o):
@@ -237,7 +378,7 @@ def unit_copy(path,parts):
     for a in parts:
         if a.kind in ("Versus","Campaign"):continue
         if a.name.startswith('Copy ') and a.hidden==2:continue
-        if a.removed:
+        if a.removed or a.flipped or a.uv_edits or a.collision_removed or a.collision_offset is not None:
             raise ValueError('Triangle edits are local to each object. Use Save As or OBJ to keep them.')
         if a.name.startswith('Copy ') or a.hidden==2:
             raise ValueError('Added and deleted objects require Save As or OBJ.')

@@ -9,6 +9,7 @@
 #include "common/translations.h"
 #include "core/log.h"
 #include "game/coop.h"
+#include "game/versus.h"
 #include "game/flash.h"
 #include "game/layout.h"
 #include "xdk/hle.h"
@@ -207,8 +208,25 @@ X86_FUNC(sub_0020DE00) {
     Return(ctx, 0, 0);
 }
 
+// Same mission entry as Continue, using the arena's base unit and no save slot.
+bool arena::start(X86Context ctx) {
+    uint32_t game=R32(kGame);
+    if(!game || coop::enabled() || !arena::mount()) return false;
+    g_resuming=false;
+    G<uint8_t>(game+kGameMission)=0;
+    G<uint8_t>(game+kGameUnit)=kFirstUnit;
+    G<uint8_t>(game+kGameStage)=1;
+    auto call=ctx;
+    CallGuest(call,kSetTargetText,{});
+    W32(kNextState,game+kMissionState);
+    CallGuest(ctx,kEnterNextState,{0});
+    LOGI("Versus: starting local PVP1 test");
+    return true;
+}
+
 // a mission entered from the menu or the mission failed page, after the game forgets the last checkpoint
 void EnterMission(X86Context&, uint8_t*) {
+    if(arena::active) { arena::entered=true;arena::ticks=0;return; }
     if (coop::enabled()) { g_resuming = false; return; }
     if (!g_resuming) {
         KeepStart(Mission(), kFirstUnit);
@@ -244,19 +262,19 @@ void RestoreCheckpoint(X86Context& ctx, uint8_t*) {
 // the checkpoint reached
 X86_EXTERN_FUNC(__imp__sub_001C8D20);
 X86_FUNC(sub_001C8D20) {
-    if (coop::enabled()) { ctx.esp += 4; return; }
+    if (arena::active || coop::enabled()) { ctx.esp += 4; return; }
     __imp__sub_001C8D20(ctx, base);
     uint32_t game = R32(kGame);
     if (R32(game + kGameState) == game + kMissionState) KeepCheckpoint();
 }
 
 // from the pause menu; the mission failed page's restart enters the mission again
-void MissionRestarted(X86Context&, uint8_t*) { if (!coop::enabled()) KeepStart(Mission(), kFirstUnit); }
+void MissionRestarted(X86Context&, uint8_t*) { if (!arena::active && !coop::enabled()) KeepStart(Mission(), kFirstUnit); }
 
 // The next mission's turn, once the profile has this one: the same one again when the next stays locked, for too few
 // objectives, and no save after the last
 void MissionFinished(X86Context&, uint8_t*) {
-    if (coop::enabled()) return;
+    if (arena::active || coop::enabled()) return;
     uint32_t at = 0;
     while (at < kMissions && G<uint8_t>(kMissionOrder + at) != Mission()) at++;
     uint32_t next = at + 1;

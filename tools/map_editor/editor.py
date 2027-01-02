@@ -1,15 +1,17 @@
 """Standalone local desktop editor. No guest code or live process required."""
 import sys, os, json, math, time, hashlib
 from pathlib import Path
+from typing import NamedTuple
 sys.path.insert(0,str(Path(os.environ['LOCALAPPDATA'])/'BlackCoopBuild/EditorLib'))
 from PySide6.QtCore import Qt,QTimer,Signal,QPoint
-from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QLabel,QVBoxLayout,QHBoxLayout,
+from PySide6.QtWidgets import (QApplication,QDialog,QMainWindow,QWidget,QLabel,QVBoxLayout,QHBoxLayout,
     QComboBox,QPushButton,QListWidget,QFileDialog,QMessageBox,QDoubleSpinBox,QCheckBox,
     QLineEdit,QAbstractItemView,QListWidgetItem)
 from PySide6.QtGui import QSurfaceFormat,QCursor,QKeySequence,QShortcut,QPainter,QColor,QPen
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from OpenGL import GL as gl
 from scene import *
+from project_save import save_project
 import gameplay as gp
 from PySide6.QtWidgets import QDockWidget,QTreeWidget,QTreeWidgetItem
 
@@ -34,8 +36,21 @@ class Overlay(QWidget):
     def paintEvent(self,event):
         self.parent().draw_overlay(self)
 
+COLORS={'Collision':(.45,.88,.59),'Props':(.38,.78,.96),'Glass':(.69,.54,.98),
+        'Structure':(.65,.74,.83),'Blocker':(1.,.69,.23),'Kill volume':(1.,.3,.32)}
+
+class PartState(NamedTuple):
+    pose:np.ndarray
+    hidden:int
+    removed:frozenset
+    collision_removed:frozenset
+    offset:object
+    flipped:frozenset
+    uv_edits:tuple
+
 class View(QOpenGLWidget):
     changed=Signal()
+    pasted_collision=Signal()
     def __init__(self):
         super().__init__()
         self.setFocusPolicy(Qt.StrongFocus)
@@ -47,6 +62,12 @@ class View(QOpenGLWidget):
         self.preview=Preview()
         self.edit_mesh=None
         self.face_ids=set()
+        self.collision_filter=None
+        self.collision_clip=[]
+        self.vertex_mode=False
+        self.corners=[]
+        self.fill_hint=''
+        self.removed_view=False
         self.bake_revision=0
         self.bake_job=None
         self.bake_timer=QTimer(self)
@@ -65,24 +86,53 @@ class View(QOpenGLWidget):
         self.invalidate_job()
         self.wire_objects.clear()
         self.edit_mesh=None;self.face_ids.clear()
+        self.vertex_mode=False
         self.parts=parts;self.selected.clear();self.undo.clear();self.redo.clear()
         self.mode='';self.axis=None;self.flyoff();self.build()
+    def visible_items(self):
+        mode=self.collision_filter
+        for i,a in enumerate(self.parts):
+            if a.hidden:continue
+            if self.collision_edit:
+                kind=a.collision_type()
+                if not kind or (a.kind=='Versus' and 'Versus' not in self.layers):continue
+                if mode=='All':
+                    if a.kind=='Structure':continue
+                elif isinstance(mode,int):
+                    if kind!='Collision':continue
+                elif mode!=kind:continue
+            elif a.kind not in self.layers or (a.kind=='Campaign' and self.category and a.category!=self.category):continue
+            if self.collision_edit or a.kind=='Collision' or getattr(a,'category','')=='Blocker':
+                indices=a.collider_ids(self.removed_view,mode if isinstance(mode,int) else None)
+                if not len(indices):continue
+                self.collider_rows[i]=indices
+                self.draw_faces[i]=a.original_faces[indices]
+            else:self.draw_faces[i]=a.faces
+            yield i,a
+
+    @property
+    def collision_edit(self):return self.collision_filter is not None
+
     def build(self):
-        items=[(i,a) for i,a in enumerate(self.parts) if a.kind in self.layers and not a.hidden and (a.kind!='Campaign' or not self.category or a.category==self.category)]
+        self.corners.clear();self.fill_hint=''
+        self.draw_faces={};self.collider_rows={}
+        items=list(self.visible_items())
         self.preview.dirty=True
         self.spans={}
-        self.markers={i for i,a in items if hasattr(a,'category')}
-        count=sum(len(a.faces) for i,a in items)
+        self.markers=set() if self.collision_edit else {i for i,a in items if hasattr(a,'category')}
+        count=sum(map(len,self.draw_faces.values()))
         self.xyz=np.empty((count,3,3),'f')
         self.ids=np.empty(count,'i')
         self.base=np.empty((count,3),'f')
         j=0
         for i,a in items:
-            sl=slice(j,j+len(a.faces));j=sl.stop
+            sl=slice(j,j+len(self.draw_faces[i]));j=sl.stop
             self.spans[i]=sl
             self.ids[sl]=i
-            self.xyz[sl]=a.vertices()[a.faces]
-            self.base[sl]=gp.color(a) if hasattr(a,'category') else {'Structure':(.62,.67,.74),'Glass':(.55,.83,.97),'Props':(.45,.75,.81),'Collision':(.52,.87,.56)}[a.kind]
+            self.xyz[sl]=a.vertices(self.collision_edit)[self.draw_faces[i]]
+            if self.collision_edit:
+                self.base[sl]=(1.,.38,.28) if self.removed_view else COLORS[a.collision_type()]
+            else:self.base[sl]=gp.color(a) if hasattr(a,'category') else {'Structure':(.62,.67,.74),'Glass':(.55,.83,.97),'Props':(.45,.75,.81),'Collision':(.52,.87,.56)}[a.kind]
         self.shade()
         self.update()
     def shade(self):
@@ -99,26 +149,101 @@ class View(QOpenGLWidget):
             self.edit_mesh=None;self.face_ids.clear()
         self.shade();self.changed.emit();self.update()
 
+    def can_cut(self,i):
+        a=self.parts[i]
+        if self.collision_edit or a.kind=='Collision' or getattr(a,'category','')=='Blocker':
+            return a.collision_type() not in (None,'Kill volume')
+        return a.editable()
+
+    def toggle_vertices(self):
+        if not self.collision_edit or self.removed_view or self.mode or self.fly:return
+        self.vertex_mode=not self.vertex_mode
+        self.edit_mesh=None;self.face_ids.clear();self.gizmo=[]
+        self.corners.clear();self.fill_hint=''
+        self.select(self.selected);self.setFocus()
+
+    def pick_vertex(self,p):
+        f,r,u=self.basis()
+        points=self.xyz.reshape(-1,3)
+        delta=points-self.pos
+        z=delta@f
+        scale=self.height()/(2*math.tan(math.radians(33))*np.maximum(z,.025))
+        dx=(delta@r)*scale+self.width()/2-p.x()
+        dy=-(delta@u)*scale+self.height()/2-p.y()
+        dist=dx*dx+dy*dy
+        hits=np.flatnonzero((z>.025)&(z<4000)&(dist<=100))
+        seen=set()
+        for k in hits[np.lexsort((z[hits],dist[hits]))]:
+            point=tuple(points[k])
+            if point in seen:continue
+            seen.add(point)
+            if not self.wire:
+                # Check the actual corner, not the mouse ray beside its edge.
+                ray=norm(delta[k])
+                t,valid=self.ray_hits(ray)
+                if np.any(valid & (t<np.linalg.norm(delta[k])-.002)):continue
+            return point
+
+    def fill_face(self):
+        if not self.vertex_mode or self.mode or self.fly:return
+        from collision_fill import make_face
+        mode=self.collision_filter
+        tag=mode if isinstance(mode,int) else 0
+        try:
+            obj=make_face(self.corners,self.pos,tag,self.xyz)
+        except ValueError as e:
+            self.fill_hint=str(e);self.update();self.setFocus();return
+        self.place_colliders([obj],duplicate=True)
+        count=len(obj.faces)
+        self.fill_hint=f"Added {count} collision triangle{'s' if count!=1 else ''}   /   Esc to finish"
+        self.update()
+
     def toggle_triangles(self):
         if self.mode or self.fly or len(self.selected)!=1:return
         i=next(iter(self.selected))
-        if i not in self.spans or not self.parts[i].editable():return
+        if i not in self.spans or not self.can_cut(i):return
         self.edit_mesh=i if self.edit_mesh is None else None
         self.face_ids.clear()
         self.gizmo=[]
         self.select([i]);self.setFocus()
 
+    def edit_surface(self,action):
+        if self.edit_mesh is None or self.edit_mesh in self.collider_rows or self.mode or self.fly:return
+        a=self.parts[self.edit_mesh]
+        if not self.face_ids or not a.editable():return
+        rows=a.active_rows()[sorted(self.face_ids)]
+        old=self.state()
+        if action=='flip':
+            a.flipped=a.flipped.symmetric_difference(rows.tolist())
+            a.refresh_faces()
+        elif action in ('u','v') and hasattr(a,'uv'):
+            a.mirror(rows,int(action=='v'))
+        else:return
+        self.build();self.record(old);self.setFocus()
+
     def cut_triangles(self,reset=False):
         if self.edit_mesh is None or self.mode or self.fly:return
         i=self.edit_mesh
         part=self.parts[i]
+        if i in self.collider_rows:
+            if not reset and not self.face_ids:return
+            old=self.state()
+            if reset:part.set_collision_removed([])
+            else:
+                ids=self.collider_rows[i][sorted(self.face_ids)].tolist()
+                part.set_collision_removed(part.collision_removed.symmetric_difference(ids))
+            self.face_ids.clear()
+            self.build();self.record(old)
+            if i not in self.spans:self.select([])
+            self.setFocus()
+            return
         if reset:
             removed=frozenset()
         else:
             if not self.face_ids or len(self.face_ids)>=len(part.faces):return
             # Picking uses the compact draw buffer. Persist original IDs
             # so consecutive cuts still refer to the same source triangles.
-            active=np.delete(np.arange(len(part.original_faces)),sorted(part.removed))
+            active=part.active_rows()
             removed=part.removed.union(active[sorted(self.face_ids)].tolist())
         if removed==part.removed:return
         old=self.state()
@@ -128,7 +253,7 @@ class View(QOpenGLWidget):
 
     def paintGL(self):
         gl.glClearColor(.099,.12,.15,1);gl.glClear(gl.GL_COLOR_BUFFER_BIT|gl.GL_DEPTH_BUFFER_BIT)
-        if not self.parts:return
+        if not self.parts or not len(self.xyz):self.overlay.update();return
         gl.glEnable(gl.GL_DEPTH_TEST);gl.glDisable(gl.GL_CULL_FACE)
         gl.glMatrixMode(gl.GL_PROJECTION);gl.glLoadIdentity()
         h=.025*math.tan(math.radians(33));w=h*self.width()/max(1,self.height())
@@ -140,8 +265,8 @@ class View(QOpenGLWidget):
         gl.glEnableClientState(gl.GL_VERTEX_ARRAY);gl.glEnableClientState(gl.GL_COLOR_ARRAY)
         gl.glVertexPointer(3,gl.GL_FLOAT,0,self.xyz)
         gl.glColorPointer(3,gl.GL_FLOAT,0,self.colors)
-        if self.wire:pass
-        elif not self.preview.mode and 'Glass' not in self.layers and not self.markers and not self.wire_objects:
+        if self.wire or not len(self.xyz):pass
+        elif self.collision_edit or not self.preview.mode and 'Glass' not in self.layers and not self.markers and not self.wire_objects:
             gl.glDrawArrays(gl.GL_TRIANGLES,0,len(self.xyz)*3)
         else:self.preview.draw(self)
         gl.glDisableClientState(gl.GL_COLOR_ARRAY)
@@ -178,6 +303,9 @@ class View(QOpenGLWidget):
                         if not j&bit:
                             gl.glVertex3fv(corners[j]);gl.glVertex3fv(corners[j|bit])
                 gl.glEnd()
+        if self.collision_edit and not self.wire:
+            gl.glColor3f(.13,.23,.27)
+            gl.glDrawArrays(gl.GL_TRIANGLES,0,len(self.xyz)*3)
         gl.glColor3f(1,.72,.25)
         for i in self.selected:
             if i in self.spans:
@@ -186,12 +314,27 @@ class View(QOpenGLWidget):
         if self.edit_mesh in self.spans and self.face_ids:
             sl=self.spans[self.edit_mesh]
             faces=np.asarray(sorted(self.face_ids),dtype='uint32')+sl.start
-            indices=(faces[:,None]*3+np.arange(3,dtype='uint32')).ravel()
             gl.glEnable(gl.GL_POLYGON_OFFSET_FILL);gl.glPolygonOffset(-2,-2)
             gl.glEnable(gl.GL_BLEND);gl.glBlendFunc(gl.GL_SRC_ALPHA,gl.GL_ONE_MINUS_SRC_ALPHA)
-            gl.glColor4f(1,.32,.03,.76)
-            gl.glDrawElements(gl.GL_TRIANGLES,len(indices),gl.GL_UNSIGNED_INT,indices)
+            batches=[(faces,(1.,.32,.03,.76))]
+            if self.edit_mesh not in self.collider_rows:
+                # The editor draws both sides. Tint the selection lightly so the
+                # winding remains clear and the underlying texture stays visible.
+                a,b,c=self.xyz[faces].transpose(1,0,2)
+                front=np.sum(np.cross(b-a,c-a)*(self.pos-a),axis=1)>=0
+                batches=[(faces[front],(.1,.87,1.,.37)),(faces[~front],(1.,.12,.4,.4))]
+            for group,color in batches:
+                if not len(group):continue
+                indices=(group[:,None]*3+np.arange(3,dtype='uint32')).ravel()
+                gl.glColor4f(*color)
+                gl.glDrawElements(gl.GL_TRIANGLES,len(indices),gl.GL_UNSIGNED_INT,indices)
             gl.glDisable(gl.GL_BLEND);gl.glDisable(gl.GL_POLYGON_OFFSET_FILL)
+        if self.vertex_mode and not self.fly:
+            gl.glPointSize(5*self.devicePixelRatioF())
+            gl.glColor3f(.88,.95,1.)
+            gl.glDepthRange(0,.99999)
+            gl.glDrawArrays(gl.GL_POINTS,0,len(self.xyz)*3)
+            gl.glDepthRange(0,1);gl.glPointSize(1)
         gl.glDisableClientState(gl.GL_VERTEX_ARRAY);gl.glDisable(gl.GL_DEPTH_TEST)
         self.overlay.update()
     def resizeEvent(self,e):
@@ -202,18 +345,44 @@ class View(QOpenGLWidget):
         p=QPainter(widget);p.setRenderHint(QPainter.Antialiasing)
         p.setPen(QColor('#e9f0f7'))
         text='Fly   •   WASD   Q/E   Shift fast   Enter finish' if self.fly else 'Perspective   /   '+str(len(self.selected))+' selected'
+        if self.collision_edit and not self.fly:
+            text=('Removed collision   /   X to restore' if self.removed_view else 'Collision   /   Select a shape   /   Edit triangles to cut faces')
         if self.mode:text={'G':'Move','R':'Rotate','S':'Scale'}[self.mode]+'   /   '+('XYZ'[self.axis] if self.axis is not None else 'Free')+'    Enter apply    Esc cancel'
         if self.edit_mesh is not None and not self.fly:
             count=len(self.face_ids)
             text=f'Triangles   /   {count} selected     Shift + click   Multi-select     X   Remove     Esc   Done'
-            if count==len(self.parts[self.edit_mesh].faces):
-                text='Keep at least one triangle. Exit with Esc to delete the whole object.'
+            if self.edit_mesh in self.collider_rows:
+                action='Restore' if self.removed_view else 'Remove'
+                text=f'Collision triangles   /   {count} selected     Shift + click   Multi-select     X   {action}     Esc   Done'
+            elif count:
+                text=f'{count} selected     N   Flip faces     U / V   Mirror texture     Cyan   Front     Pink   Back     Esc   Done'
+            else:text='Triangles    /    Click faces     Shift + click   Multi-select     A   Select all     X   Remove     Esc   Done'
+        if self.vertex_mode and not self.fly:
+            text=self.fill_hint or f'Vertices   /   {len(self.corners)} picked     Click corners in order     F   Fill     Backspace   Undo pick     Esc   Done'
+            screen=[]
+            for point in self.corners:
+                c=point-self.pos
+                depth=c@f
+                if depth<=.025:screen.append(None);continue
+                sc=self.height()/(2*math.tan(math.radians(33))*depth)
+                screen.append(QPoint(round(self.width()/2+sc*(c@r)),round(self.height()/2-sc*(c@u))))
+            p.setPen(QPen(QColor('#ffb342'),2))
+            for a,b in zip(screen,screen[1:]):
+                if a is not None and b is not None:p.drawLine(a,b)
+            if len(screen)>=3 and screen[0] is not None and screen[-1] is not None:
+                p.setPen(QPen(QColor('#ffb342'),2,Qt.DashLine))
+                p.drawLine(screen[0],screen[-1])
+            for j,pt in enumerate(screen):
+                if pt is None:continue
+                p.setPen(QPen(QColor('#161b24'),1));p.setBrush(QColor('#ffb342'))
+                p.drawEllipse(pt,9,9);p.drawText(pt+QPoint(-p.fontMetrics().horizontalAdvance(str(j+1))//2,4),str(j+1))
+            p.setPen(QColor('#e9f0f7'))
         p.fillRect(12,12,p.fontMetrics().horizontalAdvance(text)+24,28,QColor(22,26,34,223));p.drawText(24,31,text)
         if self.preview.mode==3 and self.bake_timer.isActive():
             p.fillRect(12,44,182,28,QColor(22,26,34,223))
             p.drawText(24,63,'Updating shadows...')
         self.gizmo=[]
-        if self.selected and not self.fly and self.edit_mesh is None:
+        if self.selected and not self.fly and self.edit_mesh is None and not self.vertex_mode:
             c=self.pivot()-self.pos; depth=f@c
             if depth>.03:
                 sc=self.height()/(2*math.tan(math.radians(33))*depth)
@@ -237,7 +406,7 @@ class View(QOpenGLWidget):
                 p.setPen(QPen(QColor('#ffca65'),2,Qt.DashLine))
                 p.drawLine(*line)
                 p.setBrush(QColor('#ffca65'));p.drawEllipse(line[1],4,4)
-        if self.preview.mode==3 and self.preview.sun_fit:
+        if not self.collision_edit and self.preview.mode==3 and self.preview.sun_fit:
             from sunlight import SUN
             depth=SUN@f
             if depth>.01:
@@ -268,18 +437,14 @@ class View(QOpenGLWidget):
             p.fillRect(x-size//2,y-18,size,21,QColor(12,18,23,218))
             p.setPen(QColor.fromRgbF(*gp.color(a)));p.drawText(x-size//2+6,y-3,label)
         p.end()
-    def pivot(self):return np.mean([self.parts[i].center() for i in self.selected],axis=0)
+    def pivot(self):
+        return np.mean([self.parts[i].origin+self.parts[i].pose(self.collision_edit)[:3,3] for i in self.selected],axis=0)
     def frame(self):
         if not self.selected:return
         pivot=self.pivot()
-        self.dist=max(1.,max(np.linalg.norm(self.parts[i].vertices()-pivot,axis=1).max() for i in self.selected)*2.6)
+        self.dist=max(1.,max(np.linalg.norm(self.parts[i].vertices(self.collision_edit)-pivot,axis=1).max() for i in self.selected)*2.6)
         self.pos=self.pivot()-self.basis()[0]*self.dist;self.update()
-    def pick(self,p,geometry=False,triangle=False):
-        if not geometry and not triangle:
-            for x,y,size,i in getattr(self,'labels',[]):
-                if i in self.markers and abs(p.x()-x)<size/2 and y-18<=p.y()<=y+3:return i
-        f,r,u=self.basis()
-        ray=norm(f+((2*p.x()-self.width())*r+(self.height()-2*p.y())*u)*math.tan(math.radians(33))/self.height())
+    def ray_hits(self,ray):
         a,b,c=self.xyz.transpose(1,0,2)
         # Two-sided ray intersection. Test the triangles, not their pivots.
         e=b-a;g=c-a;h=np.cross(ray,g)
@@ -288,6 +453,15 @@ class View(QOpenGLWidget):
         with np.errstate(divide='ignore',invalid='ignore'):
             x=dot(offset,h)/det;y=(q@ray)/det;t=dot(g,q)/det
             valid=(np.abs(det)>1e-8)&(x>=0)&(y>=0)&(x+y<=1)&(t>.025)
+        return t,valid
+
+    def pick(self,p,geometry=False,triangle=False):
+        if not geometry and not triangle:
+            for x,y,size,i in getattr(self,'labels',[]):
+                if i in self.markers and abs(p.x()-x)<size/2 and y-18<=p.y()<=y+3:return i
+        f,r,u=self.basis()
+        ray=norm(f+((2*p.x()-self.width())*r+(self.height()-2*p.y())*u)*math.tan(math.radians(33))/self.height())
+        t,valid=self.ray_hits(ray)
         for i in self.markers:
             if triangle or geometry or np.linalg.norm(self.parts[i].center()-self.pos)<.9:valid[self.spans[i]]=False
         if self.wire and not geometry and not triangle:
@@ -303,7 +477,7 @@ class View(QOpenGLWidget):
                 frac=np.clip(-(edges*screen).sum(2)/np.maximum((edges*edges).sum(2),1e-9),0,1)
                 valid[hits]=np.min(np.linalg.norm(screen+frac[:,:,None]*edges,axis=2),axis=1)<=4
         else:
-            for i in self.wire_objects.intersection(self.spans):
+            for i in (() if self.collision_edit else self.wire_objects.intersection(self.spans)):
                 if not triangle or i!=self.edit_mesh:valid[self.spans[i]]=False
         if not valid.any():return None
         j=np.where(valid,t,np.inf).argmin()
@@ -314,15 +488,18 @@ class View(QOpenGLWidget):
             return int(j-self.spans[self.edit_mesh].start)
         self.dist=float(t[j])
         return int(self.ids[j])
-    def insert(self,objects,delta=None):
+    def insert(self,objects,delta=None,*,collision=False,replace=()):
         if self.fly or self.mode or self.edit_mesh is not None or not objects:return
+        if self.collision_edit!=collision:return
         import copy,uuid
+        old=self.state(replace)
         self.selected=set()
         for obj in objects:
             if obj.kind in ("Campaign","Versus") and obj.kind not in self.layers:continue
             a=copy.copy(obj)
             a.name='Copy '+uuid.uuid4().hex[:12]
             a.transform=obj.transform.copy()
+            if a.collision_offset is not None:a.collision_offset=a.collision_offset.copy()
             if delta is not None:a.transform[:3,3]+=delta
             self.selected.add(len(self.parts))
             if hasattr(a,'material') and a.unit!=self.preview.path:
@@ -335,20 +512,60 @@ class View(QOpenGLWidget):
                 a.unit=self.preview.path
             self.parts.append(a)
         if not self.selected:return
+        for i in replace:self.parts[i].hidden=2
+        old.update({i:state._replace(hidden=2) for i,state in self.state().items()})
         self.build();self.select(self.selected);self.setFocus()
-        old={i:(self.parts[i].transform.copy(),2,self.parts[i].removed) for i in self.selected}
         self.record(old)
+    def selected_colliders(self):
+        items=[]
+        for i in sorted(self.selected):
+            if i not in self.collider_rows:continue
+            rows=self.collider_rows[i]
+            if self.edit_mesh is not None:rows=rows[sorted(self.face_ids)]
+            if len(rows):items.append(self.parts[i].copy_collider(rows))
+        return items
+
+    def can_paste_collision(self,items):
+        return bool(items) and all(a.kind!='Versus' or 'Versus' in self.layers for a in items)
+
+    def place_colliders(self,items,duplicate=False):
+        if self.mode or self.fly or not self.can_paste_collision(items):return
+        delta=None
+        if not duplicate:
+            target=self.pos+self.basis()[0]*min(6,max(1,self.dist))
+            delta=target-np.mean([a.center() for a in items],axis=0)
+        # All copies are live. Reveal them even if the original was copied
+        # from the removed-only view or a different collision filter.
+        self.edit_mesh=None;self.face_ids.clear()
+        self.removed_view=False
+        mode=self.collision_filter
+        if mode!='All':
+            for a in items:
+                matches=(hasattr(a,'collision_tags') and np.all(a.collision_tags==mode)
+                         if isinstance(mode,int) else a.collision_type()==mode)
+                if not matches:
+                    self.collision_filter='All'
+                    break
+        self.pasted_collision.emit()
+        self.insert(items,delta,collision=True)
+
     def copy_selected(self):
+        if self.collision_edit:
+            self.collision_clip=self.selected_colliders()
+            self.changed.emit();self.setFocus()
+            return
         import copy
         if self.selected:
             self.clip=[copy.copy(self.parts[i]) for i in sorted(self.selected)]
             for a in self.clip:a.transform=a.transform.copy()
     def paste(self):
+        if self.collision_edit:return self.place_colliders(self.collision_clip)
         items=getattr(self,'clip',[])
         if items and all(a.kind in self.layers for a in items):
             self.insert(items,self.pos+self.basis()[0]*min(6,max(1,self.dist))-
                         np.mean([a.center() for a in items],axis=0))
     def duplicate(self):
+        if self.collision_edit:return self.place_colliders(self.selected_colliders(),True)
         self.insert([self.parts[i] for i in sorted(self.selected)])
     def delete_selected(self):
         if self.edit_mesh is not None:
@@ -356,17 +573,27 @@ class View(QOpenGLWidget):
             return
         if self.mode or self.fly or not self.selected:return
         old=self.state()
-        for i in self.selected:self.parts[i].hidden=2
+        for i in self.selected:
+            a=self.parts[i]
+            if self.collision_edit:
+                a.set_collision_removed(a.collision_removed.symmetric_difference(self.collider_rows[i].tolist()))
+            else:a.hidden=2
         self.record(old);self.build();self.select([])
-    def state(self):
-        return {i:(self.parts[i].transform.copy(),self.parts[i].hidden,self.parts[i].removed) for i in self.selected}
+    def state(self,ids=None):
+        return {i:PartState(a.transform.copy(),a.hidden,a.removed,a.collision_removed,a.collision_offset,
+                            a.flipped,a.uv_edits)
+                for i in (self.selected if ids is None else ids) for a in [self.parts[i]]}
     def restore(self,states):
         self.face_ids.clear()
-        for i,(m,h,removed) in states.items():
-            self.parts[i].transform=m.copy();self.parts[i].hidden=h
-            self.parts[i].set_removed(removed)
+        changed=self.changed_meshes(states)
+        for i,state in states.items():
+            a=self.parts[i]
+            a.transform=state.pose.copy();a.hidden=state.hidden
+            a.collision_removed=state.collision_removed;a.collision_offset=state.offset
+            a.removed=state.removed;a.flipped=state.flipped;a.uv_edits=state.uv_edits
+            a.refresh_faces()
         self.build();self.select(i for i in states if i in self.spans)
-        self.refresh_contacts(states)
+        self.refresh_contacts(changed)
     def invalidate_job(self):
         self.bake_revision+=1
         self.bake_timer.stop()
@@ -418,9 +645,13 @@ class View(QOpenGLWidget):
         job=self.bake_pool.submit(preview.bake,SimpleNamespace(parts=parts))
         self.bake_job=(self.bake_revision,preview,job)
         self.bake_timer.start(100)
+    def changed_meshes(self,states):
+        return [i for i,s in states.items() for a in [self.parts[i]]
+                if a.hidden!=s.hidden or a.removed!=s.removed or a.flipped!=s.flipped
+                or not np.array_equal(a.transform,s.pose)]
     def record(self,old):
-        self.refresh_contacts(old)
-        self.undo.append((old,self.state()));self.redo.clear();self.changed.emit()
+        self.refresh_contacts(self.changed_meshes(old))
+        self.undo.append((old,self.state(old)));self.redo.clear();self.changed.emit()
     def history(self,redo=False):
         if self.mode:return
         src,dst=(self.redo,self.undo) if redo else (self.undo,self.redo)
@@ -428,7 +659,9 @@ class View(QOpenGLWidget):
         if self.edit_mesh is not None:
             before,after=src[-1]
             i=self.edit_mesh
-            if set(before)!={i} or before[i][2]==after[i][2]:return
+            if set(before)!={i}:return
+            def edits(s):return s.removed,s.collision_removed,s.flipped,s.uv_edits
+            if edits(before[i])==edits(after[i]):return
         pair=src.pop();dst.append(pair);self.restore(pair[int(redo)])
     def begin(self,mode,p,axis=None):
         if self.edit_mesh is not None or not self.selected:return
@@ -459,10 +692,14 @@ class View(QOpenGLWidget):
         else:
             factor=math.exp(np.clip((dx+dy)*.005,-4,4))
             rot=np.eye(3)*factor if axis is None else np.eye(3)+(factor-1)*np.outer(axis,axis)
-        for i,(m,h,_) in self.old.items():
-            a=self.parts[i];a.transform[:3,:3]=rot@m[:3,:3]
-            a.transform[:3,3]=self.center+rot@(a.origin+m[:3,3]-self.center)+delta-a.origin
-            self.xyz[self.spans[i]]=a.vertices()[a.faces]
+        for i,state in self.old.items():
+            m,offset=state.pose,state.offset
+            a=self.parts[i]
+            if self.collision_edit and offset is not None:m=m@offset
+            pose=m.copy();pose[:3,:3]=rot@m[:3,:3]
+            pose[:3,3]=self.center+rot@(a.origin+m[:3,3]-self.center)+delta-a.origin
+            a.set_pose(pose,self.collision_edit)
+            self.xyz[self.spans[i]]=a.vertices(self.collision_edit)[self.draw_faces[i]]
         if self.preview.baked:self.preview.dirty=True
         self.shade();self.update()
     def flyoff(self):
@@ -483,6 +720,15 @@ class View(QOpenGLWidget):
             self.flyoff();return
         if self.mode:self.finish(e.button()==R);return
         if e.button()==M:self.drag='pan' if e.modifiers()&Qt.ShiftModifier else 'orbit';self.prev=p;return
+        if self.vertex_mode and e.button() in (L,R):
+            self.fill_hint=''
+            if e.button()==R:self.corners.clear()
+            else:
+                point=self.pick_vertex(p)
+                if point is None:self.fill_hint='No vertex here. Click a white dot or press Z for wireframe'
+                elif point in self.corners:self.corners.remove(point)
+                else:self.corners.append(point)
+            self.changed.emit();self.update();return
         if e.button()!=L:return
         if self.edit_mesh is not None:
             face=self.pick(p,triangle=True)
@@ -533,6 +779,7 @@ class View(QOpenGLWidget):
         elif scope=='reset':
             self.wire=False;self.wire_objects.clear()
         else:
+            if self.collision_edit:return
             targets=self.selected-self.markers
             if not targets:return
             if targets<=self.wire_objects:self.wire_objects-=targets
@@ -551,13 +798,45 @@ class View(QOpenGLWidget):
             if key in (88,89,90):
                 self.axis=key-88;self.move(self.mapFromGlobal(QCursor.pos()),mods)
             return
+        if self.collision_edit:
+            if key==K.Key_1 and not mods:
+                if not e.isAutoRepeat():self.toggle_vertices()
+                return
+            if self.vertex_mode:
+                if key in (K.Key_Escape,K.Key_Enter,K.Key_Return):
+                    if not e.isAutoRepeat():self.toggle_vertices()
+                    return
+                if key==K.Key_F and not mods:
+                    if not e.isAutoRepeat():self.fill_face()
+                    return
+                if key in (K.Key_Backspace,K.Key_Delete,K.Key_X):
+                    if self.corners:self.corners.pop()
+                    self.fill_hint='';self.changed.emit();self.update();return
+                if key not in (K.Key_F,K.Key_Z,K.Key_F5,K.Key_QuoteLeft,K.Key_AsciiTilde,K.Key_Period):return
+            if mods&Qt.ControlModifier and key in (K.Key_C,K.Key_V):
+                if not e.isAutoRepeat():
+                    if key==K.Key_C:self.copy_selected()
+                    else:self.paste()
+                return
+            if mods&Qt.ShiftModifier and key==K.Key_D:
+                if not e.isAutoRepeat():self.duplicate()
+                return
         if self.edit_mesh is not None:
+            if not mods and self.edit_mesh not in self.collider_rows:
+                if key==K.Key_A:
+                    self.face_ids=set(range(len(self.draw_faces[self.edit_mesh])))
+                    self.changed.emit();self.update();return
+                operations={K.Key_N:'flip',K.Key_U:'u',K.Key_V:'v'}
+                if key in operations:
+                    if not e.isAutoRepeat():self.edit_surface(operations[key])
+                    return
             if key in (K.Key_Escape,K.Key_Return,K.Key_Enter):
                 if not e.isAutoRepeat():self.toggle_triangles()
                 return
             if key in (K.Key_Delete,K.Key_X):
                 if not e.isAutoRepeat():self.cut_triangles()
                 return
+            if key==K.Key_F5:super().keyPressEvent(e);return
             if key not in (K.Key_Z,K.Key_F,K.Key_Period,K.Key_AsciiTilde,K.Key_QuoteLeft):return
         if key in (K.Key_AsciiTilde,K.Key_QuoteLeft) or (key==K.Key_F and mods&Qt.ShiftModifier):
             self.startcam=self.pos.copy(),self.yaw,self.pitch
@@ -571,8 +850,9 @@ class View(QOpenGLWidget):
         elif key==K.Key_C and mods&Qt.ControlModifier:self.copy_selected()
         elif key==K.Key_V and mods&Qt.ControlModifier:self.paste()
         elif key==K.Key_D and mods&Qt.ShiftModifier:self.duplicate()
-        elif key in (K.Key_Delete,K.Key_X):self.delete_selected()
-        elif key==K.Key_H:
+        elif key in (K.Key_Delete,K.Key_X):
+            if not e.isAutoRepeat():self.delete_selected()
+        elif key==K.Key_H and not self.collision_edit:
             if mods&Qt.AltModifier:
                 self.selected={i for i,a in enumerate(self.parts) if a.hidden==1 and a.kind in self.layers}
                 old=self.state()
@@ -583,6 +863,182 @@ class View(QOpenGLWidget):
             self.record(old);self.build();self.select([])
         elif key==K.Key_Escape:self.select([])
         else:super().keyPressEvent(e)
+class WalkView(View):
+    """Modal preview with independent input, camera and OpenGL resources."""
+    def __init__(self,source,walk,dialog):
+        super().__init__()
+        self.walk=walk
+        self.dialog=dialog
+        self.running=False
+        self.hints=True
+        self.show_collision=False
+        self.layers={'Structure','Props','Glass'}
+        self.set_parts(list(source.parts))
+        # Copy only CPU-side lighting. GL texture names belong to each view.
+        self.preview.reset(source.preview.path)
+        self.preview.mode=source.preview.mode
+        self.preview.images=source.preview.images.copy()
+        self.preview.shadow_maps=source.preview.shadow_maps
+        self.preview.baked=source.preview.baked
+        self.sync_spawn()
+
+    def build(self):
+        # Keep part indices stable for the lighting cache. Omit translucent
+        # beam meshes which otherwise draw as opaque solid cones.
+        from playtest import BEAM
+        import copy
+        for i,p in enumerate(self.parts):
+            if getattr(p,'resource_id',None)==BEAM:
+                self.parts[i]=copy.copy(p);self.parts[i].hidden=True
+        super().build()
+
+    def sync_spawn(self):
+        self.pos=self.walk.eye
+        self.yaw=self.walk.yaw;self.pitch=-.12
+        self.update()
+
+    def resume(self):
+        if self.running or not self.isVisible():return
+        self.setFocus();self.running=True
+        self.setCursor(Qt.BlankCursor)
+        QCursor.setPos(self.mapToGlobal(self.rect().center()))
+        self.last=time.monotonic();self.timer.start(12);self.update()
+
+    def focusNextPrevChild(self,forward):
+        return False
+
+    def pause(self):
+        self.running=False;self.timer.stop();self.keys.clear()
+        self.unsetCursor();self.update()
+
+    def focusOutEvent(self,e):
+        self.pause()
+
+    def mousePressEvent(self,e):
+        if e.button()==L:self.resume()
+
+    def mouseMoveEvent(self,e):
+        if not self.running:return
+        center=self.rect().center()
+        q=e.position().toPoint()-center
+        if q.isNull():return
+        self.yaw+=q.x()*.003
+        self.pitch=np.clip(self.pitch-q.y()*.003,-1.55,1.55)
+        QCursor.setPos(self.mapToGlobal(center))
+
+    def wheelEvent(self,e):
+        e.accept()
+
+    def keyPressEvent(self,e):
+        key=e.key()
+        if e.isAutoRepeat():return
+        if key==K.Key_Escape:
+            self.pause();self.dialog.accept();return
+        if key==K.Key_Tab:
+            if self.running:self.pause()
+            else:self.resume()
+            return
+        if not self.running:return
+        w=self.walk
+        if key in (K.Key_R,K.Key_N):
+            w.reset(key==K.Key_N);self.sync_spawn()
+        elif key==K.Key_C:
+            w.switch_layer();self.pos=w.eye
+        elif key==K.Key_E:w.pickups(True)
+        elif key==K.Key_F1:self.hints=not self.hints
+        elif key==K.Key_V:self.show_collision=not self.show_collision
+        elif key==K.Key_P and w.versus:
+            w.source_campaign=not w.source_campaign;w.nearest=None
+            w.say('Campaign pickups on' if w.source_campaign else 'Campaign pickups off')
+        else:self.keys.add(key)
+
+    def advance(self):
+        if not self.running:return
+        now=time.monotonic();dt=min(.08,now-self.last);self.last=now
+        w=self.walk
+        front=int(K.Key_W in self.keys)-int(K.Key_S in self.keys)
+        side=int(K.Key_D in self.keys)-int(K.Key_A in self.keys)
+        s,c=math.sin(self.yaw),math.cos(self.yaw)
+        direction=norm(np.array([s*front+c*side,c*front-s*side]))
+        crouch=K.Key_Control in self.keys
+        speed=1.9 if crouch or w.crouch else 6.4 if K.Key_Shift in self.keys else 3.75
+        if front or side or not w.grounded or crouch!=w.crouch:
+            w.move(direction*speed*dt,dt,crouch)
+        else:w.blocked=False
+        w.pickups();w.notice-=dt
+        self.pos=w.eye
+        self.update()
+
+    def paintGL(self):
+        super().paintGL()
+        if not self.show_collision:return
+        # Use the actual triangles from the active walk test. A depth
+        # prepass keeps hidden edges behind the front face of each blocker.
+        world=self.walk.world
+        nearby=((world.low<=self.pos+8)&(world.high>=self.pos-8)).all(1)
+        tri=world.tri[nearby]
+        if not len(tri):return
+        gl.glEnable(gl.GL_DEPTH_TEST)
+        gl.glEnableClientState(gl.GL_VERTEX_ARRAY)
+        gl.glVertexPointer(3,gl.GL_FLOAT,0,tri)
+        gl.glColorMask(False,False,False,False)
+        gl.glDrawArrays(gl.GL_TRIANGLES,0,len(tri)*3)
+        gl.glColorMask(True,True,True,True)
+        gl.glPolygonMode(gl.GL_FRONT_AND_BACK,gl.GL_LINE)
+        gl.glEnable(gl.GL_POLYGON_OFFSET_LINE);gl.glPolygonOffset(-2,-2)
+        gl.glColor3f(.2,1.,.75)
+        gl.glDrawArrays(gl.GL_TRIANGLES,0,len(tri)*3)
+        gl.glPolygonMode(gl.GL_FRONT_AND_BACK,gl.GL_FILL)
+        gl.glDisable(gl.GL_POLYGON_OFFSET_LINE)
+        gl.glDisableClientState(gl.GL_VERTEX_ARRAY);gl.glDisable(gl.GL_DEPTH_TEST)
+
+    def draw_overlay(self,widget):
+        w=self.walk
+        p=QPainter(widget);p.setRenderHint(QPainter.Antialiasing)
+        cx,cy=self.width()//2,self.height()//2
+        def label(x,y,text,color='#f2f5fa',center=False):
+            width=p.fontMetrics().horizontalAdvance(text)+24
+            if center:x-=width//2
+            p.fillRect(x,y,width,28,QColor(14,18,24,218))
+            p.setPen(QColor(color));p.drawText(x+12,y+19,text)
+        f,r,u=self.basis()
+        scale=cy/math.tan(math.radians(33))
+        occupied=[]
+        for i,item in w.available():
+            delta=w.item_points[i]+[0,0,.22]-self.pos
+            z=delta@f
+            if z<.08 or z>22:continue
+            x=int(cx+(delta@r)*scale/z);y=int(cy-(delta@u)*scale/z)
+            if not (0<x<self.width() and 0<y<self.height()):continue
+            distance=np.linalg.norm(delta)
+            if w.world.ray(self.pos,delta/distance)<distance-.04:continue
+            color='#ffc265' if item.category=='Weapon' else '#93e8bd'
+            p.setBrush(QColor(color));p.setPen(QPen(QColor('#162129'),2))
+            p.drawEllipse(QPoint(x,y),6,6)
+            if distance<12 and not any(abs(x-a)<113 and abs(y-b)<31 for a,b in occupied):
+                name=item.label.rsplit(' ',1)[0] if item.kind=='Campaign' else item.label
+                label(x,y-41,name,color,True);occupied.append((x,y))
+        p.setPen(QPen(QColor('#ffffff'),2))
+        p.drawLine(cx-4,cy,cx+4,cy);p.drawLine(cx,cy-4,cx,cy+4)
+        label(16,16,'TEST PLAY    /    '+('Collision layer' if w.layer else 'Edited geometry')+'    /    '+w.spawn_name,'#ffc265')
+        x,y,z=w.feet
+        state='Blocked' if w.blocked else 'Falling' if not w.grounded else 'Crouched' if w.crouch else 'Grounded'
+        label(16,47,f'{state}     X {x:.2f}     Y {y:.2f}     Z {z:.2f} m')
+        if self.hints:
+            label(16,self.height()-78,'WASD  Walk     Shift  Run     Ctrl  Crouch     E  Pick up     R  Reset     N  Next spawn')
+            keys='C  Switch collision     V  Edges'
+            if w.versus:keys+='     P  Campaign pickups '+('on' if w.source_campaign else 'off')
+            label(16,self.height()-46,keys+'     F1  Help     Esc  Exit')
+        label(16,78,f'Collected  {len(w.collected)}     Remaining  {sum(1 for _ in w.available())}'+('     '+w.weapon if w.weapon else ''))
+        if w.inventory:label(16,109,'     '.join(f'{k}  {n}' for k,n in w.inventory.items()))
+        if w.notice>0:label(cx,cy-88,w.message,'#ffda93',True)
+        if w.nearest is not None:
+            a=w.items[w.nearest]
+            name=a.label.rsplit(' ',1)[0] if a.kind=='Campaign' else a.label
+            label(cx,cy+45,'E    Pick up '+name,'#93e8bd',True)
+        if not self.running:label(cx,cy-14,'Click to resume     Esc  Exit','#ffda93',True)
+        p.end()
+
 class Editor(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -615,6 +1071,15 @@ class Editor(QMainWindow):
         top.addSpacing(18);top.addWidget(self.level);top.addWidget(self.unit)
         self.level.currentIndexChanged.connect(self.units);self.units()
         top.addWidget(button('Load area',self.load_area));top.addStretch()
+        self.collision_button=button('Edit collision',self.change_collision)
+        self.collision_button.setCheckable(True)
+        self.collision_button.setToolTip('Isolate collision shapes and edit them independently of visible meshes.')
+        self.collision_button.setStyleSheet('QPushButton:checked{background:#efa84c;color:#171a1f;font-weight:bold}')
+        top.addWidget(self.collision_button)
+        self.test_button=button('Test play   F5',self.test_play)
+        self.test_button.setToolTip('Walk the current scene without saving. Select a spawn to start there.')
+        self.test_button.setStyleSheet('background:#245d4c;color:#ebfff3;font-weight:bold')
+        top.addWidget(self.test_button)
         top.addWidget(button('Open…',self.open_file));top.addWidget(button('Save as…',lambda:self.save(True)))
         save=button('Save   Ctrl+S',self.save);save.setObjectName('accent');top.addWidget(save)
         top.addWidget(button('Export OBJ',self.export))
@@ -630,9 +1095,43 @@ class Editor(QMainWindow):
         self.spawn.currentTextChanged.connect(lambda name:self.weapon.setVisible(name=='Weapon'))
         self.place=button('Add at centre',self.add_marker)
         self.output=button('Export Versus layout',self.export_layout)
-        for tool in (self.spawn,self.weapon,self.place,self.output):
+        self.arena_button=button('Build PVP1',self.build_arena)
+        self.arena_button.setToolTip('Build a local Veblensk Unit 01 map for Versus > Test PVP1. The first DM spawn is optional.')
+        for tool in (self.spawn,self.weapon,self.place,self.output,self.arena_button):
             tool.hide();bar.addWidget(tool)
         self.summary=QLabel();bar.addWidget(self.summary);bar.addStretch()
+        self.collision_bar=QWidget()
+        base.addWidget(self.collision_bar)
+        row=QHBoxLayout(self.collision_bar);row.setContentsMargins(14,0,14,7)
+        self.collision_types=QComboBox()
+        for label,key in [('All collision','All'),('Map collision','Collision'),('Props','Props'),('Glass','Glass'),
+                          ('Blockers','Blocker'),('Kill volumes','Kill volume'),('Edited walls / preview','Structure')]:
+            self.collision_types.addItem(label,key)
+        self.collision_types.setToolTip('Map flags are the raw values from the source triangles.')
+        self.collision_types.currentIndexChanged.connect(self.change_collision)
+        row.addWidget(self.collision_types)
+        self.removed_check=QCheckBox('Show removed only')
+        self.removed_check.clicked.connect(self.change_collision)
+        row.addWidget(self.removed_check)
+        self.vertex_button=button('Vertices   1',self.view.toggle_vertices)
+        self.vertex_button.setCheckable(True)
+        self.vertex_button.setStyleSheet(self.collision_button.styleSheet())
+        self.vertex_button.setToolTip('Click vertices around a gap, then F to add collision. Right-click clears the picks.')
+        row.addWidget(self.vertex_button)
+        self.fill_button=button('Fill   F',self.view.fill_face)
+        row.addWidget(self.fill_button)
+        self.reset_pose=button('Reset offset',self.reset_collision_pose)
+        row.addWidget(self.reset_pose)
+        self.copy_collision=button('Copy  Ctrl+C',self.view.copy_selected)
+        self.paste_collision=button('Paste  Ctrl+V',self.view.paste)
+        self.duplicate_collision=button('Duplicate  Shift+D',self.view.duplicate)
+        for tool in (self.copy_collision,self.paste_collision,self.duplicate_collision):row.addWidget(tool)
+        self.view.pasted_collision.connect(self.reveal_paste)
+        for kind,text in [('Collision','Map'),('Props','Props'),('Glass','Glass'),('Blocker','Blocker'),('Kill volume','Kill volume')]:
+            key=QLabel(text);key.setStyleSheet('color:'+QColor.fromRgbF(*COLORS[kind]).name()+';font-weight:bold;padding:5px')
+            row.addWidget(key)
+        row.addStretch()
+        self.collision_bar.hide()
         center=QHBoxLayout();center.setSpacing(0);base.addLayout(center,1)
         center.addWidget(self.view,1)
         panel=QWidget();panel.setFixedWidth(280);panel.setObjectName('panel');center.addWidget(panel)
@@ -641,6 +1140,7 @@ class Editor(QMainWindow):
             w=QLabel(label);w.setObjectName('section');col.addWidget(w)
         section('VIEWPORT')
         modes=QComboBox();modes.addItems(['Solid','Textures','Original lighting','Rebaked lighting'])
+        self.shading=modes
         col.addWidget(modes)
         def display(i):
             if i==3 and not self.view.preview.active and self.view.parts:
@@ -664,17 +1164,18 @@ class Editor(QMainWindow):
                 self.view.update()
             except Exception as ex:QMessageBox.warning(self,'Cannot bake',str(ex))
             finally:QApplication.restoreOverrideCursor()
-        col.addWidget(button('Rebake scene   /   Preview',bake))
+        self.bake_button=button('Rebake scene   /   Preview',bake)
+        col.addWidget(self.bake_button)
         self.materials=QComboBox()
         self.materials.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.materials.activated.connect(self.set_material)
         col.addWidget(self.materials)
         self.match=QCheckBox('Apply to matching props in area')
         col.addWidget(self.match)
-        layers=QHBoxLayout();col.addLayout(layers)
+        layers=QHBoxLayout();col.addLayout(layers);self.layer_checks=[]
         for name in ['Structure','Props','Glass','Collision']:
             c=QCheckBox('Walls' if name=='Structure' else name);c.setChecked(name in self.view.layers)
-            c.toggled.connect(lambda on,k=name:self.toggle(k,on));layers.addWidget(c)
+            c.toggled.connect(lambda on,k=name:self.toggle(k,on));layers.addWidget(c);self.layer_checks.append(c)
         tools=QHBoxLayout();col.addLayout(tools)
         self.scene_wire=QCheckBox('Wireframe  Z')
         self.scene_wire.clicked.connect(lambda:self.view.wire_toggle('scene'))
@@ -684,7 +1185,8 @@ class Editor(QMainWindow):
         wires.addWidget(self.obj_wire)
         wires.addWidget(button('Reset  Alt+Z',lambda:self.view.wire_toggle('reset')))
         tools.addWidget(button('Frame   F',self.view.frame));tools.addWidget(button('Fly',self.fly))
-        col.addWidget(button('Object library    /    All missions',self.library))
+        self.library_button=button('Object library    /    All missions',self.library)
+        col.addWidget(self.library_button)
         ops=QHBoxLayout();col.addLayout(ops)
         self.duplicate_button=button('Duplicate  Shift+D',self.view.duplicate)
         self.delete_button=button('Delete  X',self.view.delete_selected)
@@ -694,6 +1196,20 @@ class Editor(QMainWindow):
         self.triangles=button('Edit triangles',self.view.toggle_triangles)
         self.triangles.setToolTip('Select a single mesh. Click faces and press X to remove them from this placement.')
         col.addWidget(self.triangles)
+        conversion=QHBoxLayout();col.addLayout(conversion)
+        self.to_collision=button('To collision',self.convert_collision)
+        self.keep_mesh=QCheckBox('Keep mesh');self.keep_mesh.setChecked(True)
+        self.to_collision.setToolTip('Create independent map collision from the visible triangles of each selected mesh.')
+        self.keep_mesh.setToolTip('Uncheck to replace each visible object with collision only.')
+        conversion.addWidget(self.to_collision);conversion.addWidget(self.keep_mesh)
+        face_tools=QHBoxLayout();face_tools.setSpacing(3);col.addLayout(face_tools)
+        self.flip_button=button('Flip faces',lambda:self.view.edit_surface('flip'))
+        self.flip_button.setToolTip('N   Reverse selected faces. Cyan faces point toward you. Pink faces point away.')
+        self.mirror_u=button('Mirror U',lambda:self.view.edit_surface('u'))
+        self.mirror_v=button('Mirror V',lambda:self.view.edit_surface('v'))
+        self.mirror_u.setToolTip('U   Mirror selected texture coordinates horizontally')
+        self.mirror_v.setToolTip('V   Mirror selected texture coordinates vertically')
+        for tool in (self.flip_button,self.mirror_u,self.mirror_v):face_tools.addWidget(tool)
         section('SCENE')
         self.filter=QLineEdit();self.filter.setPlaceholderText("Filter objects…");col.addWidget(self.filter)
         self.filter.textChanged.connect(self.refresh)
@@ -717,10 +1233,98 @@ class Editor(QMainWindow):
         help.setStyleSheet("color:#b8c4d2;line-height:140%");col.addWidget(help)
         self.status=QLabel();self.status.setObjectName("status");base.addWidget(self.status)
         self.view.changed.connect(self.selection)
+        QShortcut(QKeySequence('F5'),self,activated=self.test_play)
         QShortcut(QKeySequence.Save,self,activated=self.save)
         QShortcut(QKeySequence.Open,self,activated=self.open_file)
         QShortcut(QKeySequence.SaveAs,self,activated=lambda:self.save(True))
         self.load_area()
+    def reveal_paste(self):
+        self.removed_check.setChecked(False)
+        if self.view.collision_filter=='All':
+            self.collision_types.blockSignals(True)
+            self.collision_types.setCurrentIndex(0)
+            self.collision_types.blockSignals(False)
+        self.filter.clear()
+
+    def change_collision(self,*args):
+        v=self.view
+        if v.mode:v.finish(True)
+        v.flyoff()
+        v.vertex_mode=False;v.edit_mesh=None;v.face_ids.clear();v.gizmo=[]
+        on=self.collision_button.isChecked()
+        v.collision_filter=self.collision_types.currentData() if on else None
+        v.removed_view=on and self.removed_check.isChecked()
+        # Showing the toolbar may immediately resize and paint the GL widget.
+        # Swap draw buffers before Qt can render a normal mesh with collision indices.
+        v.build();v.select(v.selected.intersection(v.spans))
+        self.collision_bar.setVisible(on)
+        self.summary.setVisible(not on)
+        # Keep the normal placement toolbar out of the way while editing physics.
+        for tool in (self.group,self.inspect,self.spawn,self.weapon,self.place,self.output,self.arena_button):
+            if on:tool.hide()
+            else:
+                campaign=self.play.currentIndex()==0
+                tool.setVisible(campaign if tool in (self.group,self.inspect) else not campaign and
+                                (tool!=self.weapon or self.spawn.currentText()=='Weapon'))
+        self.collision_button.setText('Done collision' if on else 'Edit collision')
+        for tool in (self.shading,self.bake_button,self.library_button,*self.layer_checks,
+                     self.inspect,self.group,self.spawn,self.weapon,self.output,self.arena_button):
+            tool.setEnabled(not on)
+        if on:self.dock.hide()
+        self.filter.clear();v.setFocus()
+
+    def convert_collision(self):
+        v=self.view
+        if v.collision_edit or v.fly or v.mode or v.edit_mesh is not None or not v.selected:return
+        sources=sorted(v.selected)
+        if not all(i in v.spans and v.parts[i].editable() for i in sources):return
+        try:objects=[v.parts[i].as_collision() for i in sources]
+        except ValueError as exc:
+            QMessageBox.warning(self,'Cannot convert selection',str(exc));return
+        self.removed_check.setChecked(False)
+        self.collision_button.setChecked(True)
+        self.collision_types.setCurrentIndex(self.collision_types.findData('Collision'))
+        if not v.collision_edit:self.change_collision()
+        self.filter.clear()
+        v.insert(objects,collision=True,replace=() if self.keep_mesh.isChecked() else sources)
+        count=sum(len(a.faces) for a in objects)
+        self.status.setText(f'   Added {count:,} map collision triangles across {len(objects)} selected objects    /    Ctrl+Z to undo')
+
+    def reset_collision_pose(self):
+        v=self.view
+        if not v.collision_edit or v.mode or v.edit_mesh is not None:return
+        old=v.state()
+        for i in v.selected:v.parts[i].collision_offset=None
+        v.build();v.record(old);v.setFocus()
+
+    def test_play(self):
+        if self.view.mode or not self.source:return
+        v=self.view
+        v.flyoff()
+        dialog=QDialog(self,Qt.Window|Qt.WindowMaximizeButtonHint|Qt.WindowCloseButtonHint)
+        dialog.setWindowTitle('Test play   /   '+self.level.currentText()+'   •   BLACK Map Editor')
+        layout=QVBoxLayout(dialog);layout.setContentsMargins(0,0,0,0)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            from playtest import Walk
+            walk=Walk(v.parts,self.play.currentIndex()==1,v.pos,v.basis()[0],v.yaw,v.selected,
+                      collision_layer=v.collision_edit and v.collision_filter!='Structure' and any(
+                          a.kind=='Collision' and not a.hidden and len(a.collider_ids()) for a in v.parts))
+            view=WalkView(v,walk,dialog)
+            layout.addWidget(view)
+        except Exception as ex:
+            dialog.deleteLater()
+            QMessageBox.warning(self,'Cannot start test play',str(ex))
+            return
+        finally:QApplication.restoreOverrideCursor()
+        cursor=QCursor.pos()
+        dialog.setMinimumSize(760,440)
+        dialog.resize(self.size())
+        dialog.showMaximized()
+        QTimer.singleShot(0,view.resume)
+        dialog.exec()
+        view.pause();dialog.deleteLater()
+        QCursor.setPos(cursor);v.setFocus()
     def fly(self):
         self.view.setFocus()
         from PySide6.QtGui import QKeyEvent
@@ -728,10 +1332,12 @@ class Editor(QMainWindow):
     def switch_mode(self,*args):
         v=self.view
         if v.mode:v.finish(True)
+        if v.collision_edit:
+            self.collision_button.setChecked(False);self.change_collision()
         versus=self.play.currentIndex()==1
         self.group.setVisible(not versus);self.inspect.setVisible(not versus)
         if versus:self.dock.hide()
-        for tool in (self.spawn,self.place,self.output):tool.setVisible(versus)
+        for tool in (self.spawn,self.place,self.output,self.arena_button):tool.setVisible(versus)
         self.weapon.setVisible(versus and self.spawn.currentText()=='Weapon')
         v.layers.difference_update(['Campaign','Versus'])
         v.category=''
@@ -743,12 +1349,30 @@ class Editor(QMainWindow):
             v.build();v.select([]);v.setFocus()
     def add_marker(self):
         v=self.view
-        if v.mode or v.fly or v.edit_mesh is not None:return
+        if v.collision_edit or v.mode or v.fly or v.edit_mesh is not None:return
         category=self.spawn.currentText()
         label=self.weapon.currentText() if category=='Weapon' else category
         hit=v.pick(v.rect().center(),True)
         pos=v.pos+v.basis()[0]*(v.dist if hit is not None and v.dist<150 else 4)
         v.insert([gp.marker(label,pos,'Versus',category,np.degrees(-v.yaw))])
+    def build_arena(self):
+        if not self.source or self.view.mode or self.view.fly or self.view.collision_edit:return
+        from arena import compile_arena
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            spawn=compile_arena(dict(version=1,versus=bool(self.play.currentIndex()),
+                unit=self.source.relative_to(LEVELS).as_posix(),source=self.digest,rebake=self.view.preview.active or self.view.preview.mode==3,
+                edits=json.loads(self.snapshot())))
+        except (OSError,ValueError,KeyError,IndexError,TypeError) as e:
+            error=str(e)
+        else:
+            self.status.setText('   Built PVP1    /    '+('First DM spawn' if spawn else 'Vanilla spawn')+
+                                '    /    Open Versus > Test PVP1 in BLACK')
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        QMessageBox.warning(self,'Cannot build PVP1',error)
+
     def export_layout(self):
         v=self.view
         items=gp.layout(v)
@@ -756,14 +1380,14 @@ class Editor(QMainWindow):
         required={'DM':['DM spawn'],'TDM':['Red team spawn','Blue team spawn'],
                   'CTF':['Red team spawn','Blue team spawn','Red flag','Blue flag','Red capture zone','Blue capture zone']}
         ready=[key for key,names in required.items() if set(names)<=kinds]
-        if not ready:
-            QMessageBox.warning(self,'Missing spawns','Add a DM spawn or a spawn for each team.');return
+        if 'DM spawn' not in kinds:ready.insert(0,'DM')
         name=QFileDialog.getSaveFileName(self,'Save Versus layout',str(MAPS/'Arena.versus.json'),'JSON (*.json)')[0]
         if name:
             changes=json.loads(self.snapshot())
             scenery={a.name:changes[a.name] for a in v.parts if a.name in changes and not hasattr(a,'category')}
             data=dict(version=1,scenery=scenery,unit=self.source.relative_to(LEVELS).as_posix(),source=self.digest,
                       coordinates='editor Z up, metres',modes=ready,campaign=False,placements=items)
+            if 'DM spawn' not in kinds:data['dmSpawnFallback']='vanilla'
             try:Path(name).write_text(json.dumps(data,indent=2))
             except OSError as ex:QMessageBox.warning(self,'Export failed',str(ex))
     def set_material(self,index):
@@ -812,6 +1436,10 @@ class Editor(QMainWindow):
                             not np.isfinite(points).all() or faces.min()<0 or faces.max()>=len(points)):
                             raise ValueError('Invalid copy')
                         a=Part(name,t['kind'],points@BASIS,faces)
+                        if 'collision_source' in t:
+                            if a.kind!='Collision' or t['collision_source'] not in ('Collision','Structure','Props','Glass'):
+                                raise ValueError('Invalid collision source')
+                            a.collision_source=t['collision_source']
                         if 'resource_id' in t:a.resource_id=t['resource_id']
                         if 'category' in t:
                             a.category=t['category'];a.label=t['label'];a.origin=np.array(t['origin'],float)
@@ -822,10 +1450,32 @@ class Editor(QMainWindow):
                         parts.append(a);by_name[name]=a
                     if 'removed_triangles' in t:
                         by_name[name].set_removed(t['removed_triangles'])
+                    obj=by_name[name]
+                    obj.load_surface_edits(t)
+                    if 'collision_tags' in t and name.startswith('Copy '):
+                        tags=np.asarray(t['collision_tags'],dtype=np.uint32)
+                        if obj.kind!='Collision' or tags.shape!=(len(obj.original_faces),):raise ValueError('Invalid map flags')
+                        obj.collision_tags=tags
+                    if 'collision_removed' in t:obj.set_collision_removed(t['collision_removed'])
+                    if 'collision_offset' in t:
+                        offset=np.asarray(t['collision_offset'],float)
+                        if (obj.kind not in ('Structure','Glass','Props') or offset.shape!=(4,4)
+                                or not np.isfinite(offset).all() or np.max(np.abs(offset))>10000
+                                or not np.array_equal(offset[3],[0,0,0,1])):raise ValueError('Invalid collision offset')
+                        obj.collision_offset=offset
                     by_name[name].override=t.get('override')
                     by_name[name].transform=mat;by_name[name].hidden=int(t['hidden'])
             for a in parts:
                 if hasattr(a,'material'):a.unit=path
+            if self.view.collision_edit:
+                self.collision_button.setChecked(False);self.change_collision()
+            combo=self.collision_types
+            combo.blockSignals(True)
+            while combo.count()>7:combo.removeItem(7)
+            for tag in sorted({int(tag) for a in parts if hasattr(a,'collision_tags') for tag in a.collision_tags}):
+                combo.addItem(f'Map flag  0x{tag:08X}',tag)
+            combo.setCurrentIndex(0);combo.blockSignals(False)
+            self.removed_check.setChecked(False)
             self.play.setCurrentIndex(int(bool(data and data.get('versus'))))
             self.graph=graph
             self.bykey={a.key:i for i,a in enumerate(parts) if hasattr(a,'key')}
@@ -923,19 +1573,44 @@ class Editor(QMainWindow):
         v=self.view
         editing=v.edit_mesh is not None
         mesh=v.parts[next(iter(v.selected))] if len(v.selected)==1 else None
-        self.triangles.setEnabled(mesh is not None and mesh.editable())
+        idx=next(iter(v.selected)) if mesh is not None else None
+        collider=idx in v.collider_rows
+        for tool in (self.to_collision,self.keep_mesh):tool.setVisible(not editing and not v.collision_edit)
+        self.to_collision.setEnabled(bool(v.selected) and all(i in v.spans and v.parts[i].editable() for i in v.selected))
+        for tool in (self.flip_button,self.mirror_u,self.mirror_v):
+            tool.setVisible(editing and not collider)
+            tool.setEnabled(bool(v.face_ids) and (tool==self.flip_button or hasattr(mesh,'uv')))
+        self.triangles.setEnabled(not v.vertex_mode and mesh is not None and idx in v.spans and v.can_cut(idx))
+        if v.collision_edit:
+            self.vertex_button.setChecked(v.vertex_mode)
+            self.vertex_button.setEnabled(not v.removed_view)
+            self.fill_button.setVisible(v.vertex_mode)
+            self.fill_button.setEnabled(len(v.corners)>=3)
+            for tool in (self.copy_collision,self.paste_collision,self.duplicate_collision,self.reset_pose):
+                tool.setVisible(not v.vertex_mode)
+            can_copy=bool(v.face_ids if editing else v.selected)
+            self.copy_collision.setEnabled(can_copy)
+            self.duplicate_collision.setEnabled(can_copy)
+            self.paste_collision.setEnabled(v.can_paste_collision(v.collision_clip))
+            count=len(v.collision_clip)
+            self.paste_collision.setText(f'Paste ({count})  Ctrl+V' if count else 'Paste  Ctrl+V')
+        self.reset_pose.setEnabled(not editing and not v.vertex_mode and any(v.parts[i].collision_offset is not None for i in v.selected))
+        self.triangles.setToolTip('Cut or restore collision faces on this shape only' if collider else
+            'Select one mesh. Click faces and press X to remove them from this placement.')
         self.triangles.setText('Done editing   Esc' if editing else 'Edit triangles')
-        self.duplicate_button.setVisible(not editing)
+        self.duplicate_button.setVisible(not editing and not v.collision_edit)
         self.restore_faces.setVisible(editing)
-        self.restore_faces.setEnabled(editing and bool(mesh.removed))
-        self.delete_button.setText('Remove faces  X' if editing else 'Delete  X')
-        self.delete_button.setEnabled(0<len(v.face_ids)<len(mesh.faces) if editing else bool(v.selected))
-        self.list.setEnabled(not editing)
-        self.match.setEnabled(not editing)
-        self.place.setEnabled(not editing)
+        self.restore_faces.setEnabled(editing and bool(mesh.collision_removed if collider else mesh.removed))
+        self.delete_button.setText('Restore  X' if v.removed_view else 'Remove faces  X' if editing else 'Remove collision  X' if v.collision_edit else 'Delete  X')
+        can_delete=bool(v.selected)
+        if editing:can_delete=bool(v.face_ids) if collider else 0<len(v.face_ids)<len(mesh.faces)
+        self.delete_button.setEnabled(can_delete and not v.vertex_mode)
+        self.list.setEnabled(not editing and not v.vertex_mode)
+        self.match.setEnabled(not editing and not v.collision_edit)
+        self.place.setEnabled(not editing and not v.collision_edit)
         self.scene_wire.setChecked(v.wire)
         targets=v.selected-v.markers
-        self.obj_wire.setEnabled(bool(targets))
+        self.obj_wire.setEnabled(bool(targets) and not v.collision_edit)
         self.obj_wire.setText(('Fill selected' if targets and targets<=v.wire_objects else 'Wire selected')+'   Shift+Z')
         if not self.source:return
         v=self.view
@@ -947,18 +1622,21 @@ class Editor(QMainWindow):
         if len(v.selected)==1:
             i=next(iter(v.selected))
             if i in self.items:self.list.scrollToItem(self.items[i])
-            self.info.setText(getattr(v.parts[i],'label',None) or v.parts[i].name+'    /    '+str(len(v.parts[i].faces))+' faces')
+            name=getattr(mesh,'label',mesh.name)
+            self.info.setText(name+'    /    '+str(len(v.draw_faces.get(i,())))+' faces')
+            if v.collision_edit and mesh.collision_type()=='Kill volume':self.info.setText('Kill volume   /   Box only. Move, rotate or scale.')
         else:self.info.setText(f"{len(v.selected)} selected")
         self.list.blockSignals(False)
         target=v.parts[next(iter(v.selected))] if v.selected else None
         self.script_tree(target)
-        self.materials.setEnabled(not editing and hasattr(target,'uv'))
+        self.materials.setEnabled(not v.collision_edit and not editing and hasattr(target,'uv'))
         self.materials.setCurrentIndex(max(0,self.materials.findData(getattr(target,'override',None))))
         pos=v.pivot() if v.selected else (0,0,0)
         for i,w in enumerate(self.xyz):
-            w.setEnabled(not editing and bool(v.selected));w.setValue(float(pos[i]))
+            w.setEnabled(not editing and not v.vertex_mode and bool(v.selected));w.setValue(float(pos[i]))
         name=self.file.stem if self.file else 'Untitled'
         self.setWindowTitle(f"{name}   •   BLACK Map Editor")
+        self.status.setToolTip(str(self.file or MAPS))
         self.status.setText(f"   {MISSIONS[int(self.source.parent.name[-2:])]}    /    {self.source.stem}      •      {len(v.spans):,} objects      •      {len(v.xyz):,} triangles      •      {name}     |     Local project")
     def apply_coord(self,j):
         v=self.view
@@ -967,15 +1645,23 @@ class Editor(QMainWindow):
         diff=self.xyz[j].value()-v.pivot()[j]
         if abs(diff)<.00051:return
         old=v.state()
-        for i in v.selected:v.parts[i].transform[j,3]+=diff
+        for i in v.selected:
+            a=v.parts[i];pose=a.pose(v.collision_edit).copy();pose[j,3]+=diff
+            a.set_pose(pose,v.collision_edit)
         v.build();v.record(old)
     def snapshot(self):
         edits={}
         for a in self.view.parts:
             added=a.name.startswith('Copy ')
             if added and a.hidden==2:continue
-            if not added and not a.hidden and not a.removed and not getattr(a,"override",None) and np.array_equal(a.transform,IDENTITY):continue
+            if not added and not a.hidden and not a.removed and not a.flipped and not a.uv_edits and not a.collision_removed and a.collision_offset is None and not getattr(a,"override",None) and np.array_equal(a.transform,IDENTITY):continue
             entry=dict(matrix=a.transform.tolist(),hidden=a.hidden)
+            if a.collision_removed:entry['collision_removed']=sorted(a.collision_removed)
+            if a.collision_offset is not None:entry['collision_offset']=a.collision_offset.tolist()
+            if added and hasattr(a,'collision_source'):entry['collision_source']=a.collision_source
+            if added and hasattr(a,'collision_tags'):entry['collision_tags']=a.collision_tags.tolist()
+            if a.flipped:entry['flipped']=sorted(a.flipped)
+            if a.uv_edits:entry['face_uv']=[[j,*coords] for j,coords in a.uv_edits]
             if a.removed:entry['removed_triangles']=sorted(a.removed)
             if added:entry.update(kind=a.kind,points=a.points.tolist(),faces=a.original_faces.tolist())
             if added and hasattr(a,'resource_id'):entry['resource_id']=a.resource_id
@@ -995,7 +1681,7 @@ class Editor(QMainWindow):
         if self.view.mode:return False
         path=self.file
         if not path or copy:
-            name=QFileDialog.getSaveFileName(self,'Save map variant',str(MAPS/'Untitled.blackscene'),'BLACK scene (*.blackscene)')[0]
+            name=QFileDialog.getSaveFileName(self,'Save map variant',str(MAPS/(path.name if path else 'Untitled.blackscene')),'BLACK scene (*.blackscene)')[0]
             if not name:return False
             path=Path(name).with_suffix('.blackscene')
         v=self.view
@@ -1003,9 +1689,15 @@ class Editor(QMainWindow):
         data=dict(version=1,versus=bool(self.play.currentIndex()),unit=str(self.source.relative_to(LEVELS).as_posix()),source=self.digest,
                   camera=[v.pos.tolist(),v.yaw,v.pitch,v.dist],edits=json.loads(raw),rebake=v.preview.active)
         try:
-            tmp=path.with_suffix('.blackscene.tmp');tmp.write_text(json.dumps(data,indent=2));tmp.replace(path)
-        except OSError as e:QMessageBox.warning(self,'Save failed',str(e));return False
-        self.file=path;self.saved_mode=self.play.currentIndex();self.bake_changed=False;self.clean=raw;self.selection();return True
+            saved=save_project(path,data,MAPS)
+        except OSError as e:
+            QMessageBox.warning(self,'Save failed',f'Keep the editor open and use Save As to choose another folder.\n\n{e}')
+            return False
+        self.file=saved;self.saved_mode=self.play.currentIndex();self.bake_changed=False;self.clean=raw;self.selection()
+        if saved!=path:
+            QMessageBox.information(self,'Recovery copy saved',
+                f'Could not write to {path}.\n\nSaved your edits here instead:\n{saved}\n\nCtrl+S will now update this copy.')
+        return True
     def open_file(self):
         if not self.confirm():return
         name=QFileDialog.getOpenFileName(self,'Open map variant',str(MAPS),'BLACK scene (*.blackscene)')[0]
@@ -1022,7 +1714,7 @@ class Editor(QMainWindow):
         self.load(path,data,Path(name))
     def unit_export(self):
         if self.view.mode:return
-        if any(a.removed and a.hidden!=2 for a in self.view.parts):
+        if any((a.removed or a.flipped or a.uv_edits or a.collision_removed or a.collision_offset is not None) and a.hidden!=2 for a in self.view.parts):
             QMessageBox.warning(self,'Triangle edits','Save the project or export OBJ. Unit copy cannot store per-object triangle edits.')
             return
         if QMessageBox.question(self,'Experimental unit copy',
@@ -1042,13 +1734,21 @@ class Editor(QMainWindow):
         if not name:return
         try:
             with Path(name).with_suffix('.obj').open('w') as f:
-                j=1
+                j=1;vt=1
                 for i in self.view.spans:
                     a=self.view.parts[i]
-                    if hasattr(a,'category'):continue
+                    if hasattr(a,'category') and not self.view.collision_edit:continue
                     f.write('o '+a.name.replace(' ','_')+'\n')
-                    np.savetxt(f,a.vertices(),fmt='v %.7g %.7g %.7g')
-                    np.savetxt(f,a.faces+j,fmt='f %d %d %d')
+                    np.savetxt(f,a.vertices(self.view.collision_edit),fmt='v %.7g %.7g %.7g')
+                    faces=self.view.draw_faces[i]+j
+                    if not self.view.collision_edit and hasattr(a,'uv'):
+                        coords=a.face_uv()[:,:,:2].reshape(-1,2).copy()
+                        coords[:,1]=1-coords[:,1]
+                        np.savetxt(f,coords,fmt='vt %.8g %.8g')
+                        pairs=np.column_stack((faces.ravel(),np.arange(vt,vt+len(coords))))
+                        np.savetxt(f,pairs.reshape(-1,6),fmt='f %d/%d %d/%d %d/%d')
+                        vt+=len(coords)
+                    else:np.savetxt(f,faces,fmt='f %d %d %d')
                     j+=len(a.points)
             self.status.setText('   Visible layers exported to '+name)
         except OSError as e:QMessageBox.warning(self,'Export failed',str(e))
@@ -1075,7 +1775,8 @@ def start():
     QScrollBar:vertical{background:#1a1e25;width:10px}
     QScrollBar::handle:vertical{background:#505c6e;min-height:30px}
     """)
-    MAPS.mkdir(parents=True,exist_ok=True)
+    try:MAPS.mkdir(parents=True,exist_ok=True)
+    except OSError:pass  # Keep Save As available even if the default folder is unavailable.
     window=Editor();window.showMaximized();window.view.setFocus()
     return app,window
 

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "game/coop.h"
+#include "game/versus.h"
 #include "common/online.h"
 #include "common/updates.h"
 #include <iterator>
@@ -676,7 +677,7 @@ struct VersusMenu {
     bool open=false, lan=false, team=false, hidden=false, fire=false;
     bool ads=true, lean=true, sprint=true;
     int edit=-1, map=0, seats=8, score=25, minutes=10;
-    bool silver=false;
+    bool silver=false, hasArena=false, loadError=false;
     std::string server;
 
     void go(X86Context& ctx,Page next,int row=0) {
@@ -687,7 +688,7 @@ struct VersusMenu {
         flash::Focus(ctx,lobbyRows[ServerBrowser::order[row]]);
     }
     bool draw(X86Context& ctx,uint32_t ui,uint32_t focus,unsigned action) {
-        const int count=page==Rules?10:page==Host?countHost():page==Summary?1:page==Join?1:2;
+        const int count=page==Rules?10:page==Host?countHost():page==Summary?1:page==Join?1:page==Network && hasArena?3:2;
         servers.layout(ctx,count);
         int row=-1;
         for(int i=0;i<count;i++) {
@@ -722,7 +723,10 @@ struct VersusMenu {
         auto mode=team?"TEAM DEATHMATCH":"DEATHMATCH";
         if(page==Network) {
             show(0,"SERVER");show(1,"LAN");
-            if(ok && row>=0) {lan=row==1;go(ctx,Action);}
+            if(hasArena) show(2,loadError?"MAP UNAVAILABLE":"TEST PVP1");
+            if(ok && row==2 && hasArena) {
+                loadError=!arena::start(ctx);
+            } else if(ok && row>=0) {lan=row==1;go(ctx,Action);}
         } else if(page==Action) {
             show(0,"HOST GAME");show(1,"JOIN GAME");
             if(ok && row>=0) go(ctx,row?Join:Host);
@@ -819,6 +823,8 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         if(!autoLobby && ((focus!=extra && focus!=versusButton) || input!=kInputConfirm)) return;
         versus.open=!autoLobby && focus==versusButton;
         versus.page=VersusMenu::Network;
+        versus.hasArena=versus.open && arena::available();
+        versus.loadError=false;
         versus.edit=-1;
         game::CoopRow(ctx,kCoopHeading,0,versus.open?"VERSUS":"CO-OP");
         autoLobby=false;
@@ -859,7 +865,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
     Visible(heading,now-headingStart>=65);
     auto build=lobbyRows[kCoopBuild];
     game::CoopRow(ctx,kCoopBuild,0,versus.open?
-        (versus.page==VersusMenu::Join?"MATCHMAKING NOT AVAILABLE":"MATCH SETUP PREVIEW"):"BUILD " BLACK_COOP_BUILD);
+        (versus.page==VersusMenu::Join?"MATCHMAKING NOT AVAILABLE":versus.page==VersusMenu::Network && versus.hasArena?"LOCAL MAP TEST":"MATCH SETUP PREVIEW"):"BUILD " BLACK_COOP_BUILD);
     Follow(build,heading);
     G<float>(build+flash::kClipY)=G<float>(lobbyRows[0]+flash::kClipY)-32.f;
     G<float>(build+flash::kClipScaleX)=G<float>(build+flash::kClipScaleY)=.72f;
@@ -1079,6 +1085,7 @@ void UpdateButton(X86Context& ctx, uint32_t ui, const TitleMenu& title, uint32_t
         return;
     }
     if (R32(ui + kPageLeaving) || R32(ui + kPageAsked) == 1) return;
+    arena::leave();
     if(servers.page==ServerBrowser::Games && !servers.preview && !coop::enabled()) online::cancelRoom();
     servers.linked=-1;servers.preview=false;
     servers.page=ServerBrowser::Root;servers.edit=-1;servers.address.clear();

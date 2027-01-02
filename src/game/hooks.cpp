@@ -19,6 +19,7 @@
 #include "game/gun.h"
 #include "game/layout.h"
 #include "game/coop.h"
+#include "game/versus.h"
 #include "sound/peer.h"
 #include "common/online.h"
 #include <atomic>
@@ -4330,6 +4331,7 @@ static uint32_t EncounterSpawn(uint32_t def,uint32_t overrideId) {
 X86_EXTERN_FUNC(__imp__sub_001B2BC0);
 X86_FUNC(sub_001B2BC0) {
     auto sp=ctx.esp,d=R32(sp+8);
+    if(arena::active && d && R32(d)<=9) {ctx.eax=0;ctx.esp+=24;return;}
     if(!coop::useAlly() || !d || R32(d)>9)
         return __imp__sub_001B2BC0(ctx,base);
     auto previous=encounterNode;
@@ -5270,6 +5272,7 @@ static void EnsurePeer(X86Context call,uint32_t d) {
 X86_EXTERN_FUNC(__imp__sub_001B3070);
 X86_FUNC(sub_001B3070) {
     auto a=ctx.eax,d=R32(a+0x18);
+    if(arena::active && d && R32(d)>=3 && R32(d)<=9) {ctx.esp+=4;return;}
     if(!coop::useAlly() || !d || R32(d)<3 || R32(d)>9)
         return __imp__sub_001B3070(ctx,base);
     EnsurePeer(ctx,d);
@@ -6712,6 +6715,18 @@ X86_FUNC(sub_001801B0) {
 }
 bool IsFireClip(const std::string& name);
 void CoopAnimationTick(X86Context& ctx,uint32_t ac,uint32_t clip) {
+    if(arena::active && arena::entered && R32(kWorld) && Player() && R32(ac+kAnimOwner)==Player()) {
+        auto p=Player();
+        if(++arena::ticks==1 && arena::customSpawn) {
+            for(int i=0;i<3;i++) {
+                float delta=arena::spawn[i]-G<float>(p+0xa0+i*4);
+                for(auto field:{0x20u,0xA0u,0x100u,0x190u,0x210u,0x220u,0x230u})
+                    G<float>(p+field+i*4)+=delta;
+            }
+        }
+        if(combatTrace && arena::ticks%60==1)
+            combatLog("arena %u player %.3f %.3f %.3f\n",arena::ticks,G<float>(p+0xa0),G<float>(p+0xa4),G<float>(p+0xa8));
+    }
     if(coop::useAlly()) {
         MatchPerformance(ctx,ac);
         SyncEnemy(ctx,R32(ac+kAnimOwner));

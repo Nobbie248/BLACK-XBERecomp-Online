@@ -3,6 +3,16 @@ from PIL import Image
 from OpenGL import GL as gl
 from scene import u
 
+def swizzle_indices(w,h):
+    y,x=np.indices((h,w))
+    idx=np.zeros_like(x)
+    bit=1
+    for j in range(12):
+        for axis,size in [(x,w),(y,h)]:
+            if 1<<j<size:
+                idx+=((axis>>j)&1)*bit;bit*=2
+    return idx
+
 class Preview:
     def __init__(self):
         self.mode=0
@@ -34,13 +44,7 @@ class Preview:
             except (OSError,ValueError):return
         elif fmt==11:
             if t+128+w*h>len(b):return
-            y,x=np.indices((h,w))
-            idx=np.zeros_like(x)
-            bit=1
-            for j in range(12):
-                for axis,size in [(x,w),(y,h)]:
-                    if 1<<j<size:
-                        idx+=((axis>>j)&1)*bit;bit*=2
+            idx=swizzle_indices(w,h)
             if idx.max()>=w*h:return
             im=np.repeat(np.frombuffer(b,'u1',w*h,t+128)[idx,None],3,axis=2)
         else:return
@@ -94,7 +98,7 @@ class Preview:
                 if i in corners:
                     visibility,incident=corners[i]
                     color=np.clip(incident+visibility*color*(.2 if sun else 1.),0,1)
-                result[i]=(a.transform.copy(),color,a.removed)
+                result[i]=(a.transform.copy(),color,a.removed,a.flipped)
         for key in list(self.gpu):
             if isinstance(key,tuple):self.release.append(self.gpu.pop(key))
         self.shadow_maps=maps
@@ -112,10 +116,10 @@ class Preview:
             if hasattr(a,'category') or i in v.wire_objects:continue
             mat=getattr(a,'material',(None,None))
             # A background bake can still describe the mesh before a cut.
-            changed=(i in self.baked and self.baked[i][2]==a.removed and
+            changed=(i in self.baked and self.baked[i][2:]==(a.removed,a.flipped) and
                      np.array_equal(self.baked[i][0],a.transform))
             mat=(a.kind=='Glass',mat[0],getattr(a,'override',None) or mat[1],changed)
-            if hasattr(a,'uv'):uv[sl]=a.uv[a.faces]
+            if hasattr(a,'uv'):uv[sl]=a.face_uv()
             if changed and mat[2]:self.lit[sl]*=self.baked[i][1]
             batches.setdefault(mat,[]).append(np.arange(3*sl.start,3*sl.stop,dtype='uint32'))
         self.groups={key:np.concatenate(ix) for key,ix in batches.items()}
