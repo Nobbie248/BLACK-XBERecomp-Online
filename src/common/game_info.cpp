@@ -19,13 +19,13 @@
 #include "audio/audio.h"
 #include "sound/peer.h"
 #include "common/menu.h"
+#include "common/coop_name.h"
 #include "common/updates.h"
 #include "common/menu_font.h"
 #include "common/monitor.h"
 #include "common/mouse_keyboard.h"
 #include "common/options.h"
 
-bool CoopNaming();
 namespace game {
 
 namespace {
@@ -52,6 +52,30 @@ uintptr_t PanelKey(uintptr_t wp) {
 // the panel's keys and the mouse; F3 and the display mode stay with the host
 bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
     using namespace app;
+    if(input::coopName.active() && !MenuOpen()) {
+        using Edit=input::CoopNameEditor;
+        if(msg==WM_KILLFOCUS) input::coopName.act(Edit::Accept);
+        if(msg==WM_CHAR) {
+            if(wp==1) input::coopName.act(Edit::SelectAll); // Ctrl+A
+            else input::coopName.type(unsigned(wp));
+            *result=0;
+            return true;
+        }
+        if(msg==WM_KEYDOWN) {
+            switch(wp) {
+            case VK_LEFT: input::coopName.act(Edit::Left); break;
+            case VK_RIGHT: input::coopName.act(Edit::Right); break;
+            case VK_HOME: input::coopName.act(Edit::Home); break;
+            case VK_END: input::coopName.act(Edit::End); break;
+            case VK_DELETE: input::coopName.act(Edit::Delete); break;
+            case VK_BACK: input::coopName.act(Edit::Backspace); break;
+            case VK_RETURN: if(!(lp&kKeyWasDown)) input::coopName.act(Edit::Accept); break;
+            case VK_ESCAPE: if(!(lp&kKeyWasDown)) input::coopName.act(Edit::Cancel); break;
+            }
+            *result=0;
+            return true;
+        }
+    }
     bool key = msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP;
     const bool overlay = MenuOpen() && !panel::IsOpen();
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
@@ -76,7 +100,7 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
         case WM_SYSKEYDOWN:
             if(msg==WM_KEYDOWN && !MenuOpen() && coop::seat() &&
                (coop::typing() || (wp=='Y' && !(lp&kKeyWasDown) &&
-                !CoopNaming() && !input::TextInputBusy()))) {
+                !input::TextInputBusy()))) {
                 menuPress=0;
                 if(wp==VK_RETURN || wp==VK_ESCAPE) {
                     chatRelease=int(wp);

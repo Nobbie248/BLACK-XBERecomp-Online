@@ -24,6 +24,7 @@
 
 #include "app/app.h"
 #include "common/menu.h"
+#include "common/coop_name.h"
 #include "common/mouse_keyboard.h"
 
 #include "core/log.h"
@@ -272,41 +273,21 @@ struct NetworkSetup {
         key[vk]=down;
         return edge;
     }
-    std::atomic<bool> naming{false};
     bool nameRow=false;
-    std::string name;
-    void nameField(X86Context& ctx,uint32_t ui,unsigned input,int field,const char* prefix) {
+    void nameField(X86Context& ctx,uint32_t ui,unsigned action,int field,std::string* server=nullptr) {
         W32(ui+kMenuInput,0);
-        const std::string chars="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ ";
-        if(input==kInputConfirm) {naming=false;return;}
-        if(input==kInputBack) {
-            if(!name.empty()) name.erase(cursor?--cursor:0,1);
-            else naming=false;
+        using Edit=input::CoopNameEditor;
+        // Keyboard entry is handled in the window. A/B can still close the
+        // field, but the pad and menu arrows never type characters.
+        if(action==kInputConfirm) input::coopName.act(Edit::Accept);
+        if(action==kInputBack) input::coopName.act(Edit::Cancel);
+        auto view=input::coopName.read();
+        if(view.result==Edit::Saved) {
+            if(server) *server=view.text;
+            else coop::setName(view.text);
         }
-        if(pressed(VK_ESCAPE)) {naming=false;return;}
-        if(pressed(VK_DELETE)) {name.clear();cursor=0;}
-        if(pressed(VK_BACK) && cursor && input!=kInputBack) name.erase(--cursor,1);
-        bool typed=false;
-        for(char c:chars) {
-            int vk=c=='_'?VK_OEM_MINUS:c;
-            if(c=='-') continue;
-            if(pressed(vk) && name.size()<12) {
-                name.insert(cursor++,1,c=='_' && GetAsyncKeyState(VK_SHIFT)>=0?'-':c);
-                typed=true;
-            }
-        }
-        if(!typed) {
-            if(input==kInputLeft && cursor) --cursor;
-            if(input==kInputRight && cursor<name.size()) ++cursor;
-            if(input==kInputUp || input==kInputDown) {
-                if(cursor==name.size() && cursor<12) name+=input==kInputUp?'A':'9';
-                else if(cursor<name.size()) name[cursor]=chars[(chars.find(name[cursor])+
-                    (input==kInputUp?1:chars.size()-1))%chars.size()];
-            }
-        }
-        auto display=name;
-        display.insert(cursor,"_");
-        game::CoopRow(ctx,field,0,(prefix+display).c_str());
+        if(view.result==Edit::Editing)
+            game::CoopRow(ctx,field,0,((server?"SERVER  ":"PLAYER  ")+view.text).c_str());
     }
 };
 static NetworkSetup setup;
@@ -382,7 +363,7 @@ struct ServerBrowser {
         linked=count;
     }
     void go(X86Context& ctx,Page next,int index=0) {
-        page=next;selectedId.clear();selectedRow=-1;listCount=0;first=0;edit=-1;setup.naming=false;error.clear();
+        page=next;selectedId.clear();selectedRow=-1;listCount=0;first=0;edit=-1;input::coopName.reset();error.clear();
         flash::Focus(ctx,lobbyRows[order[index]]);
     }
     bool draw(X86Context& ctx,uint32_t ui,uint32_t focus,unsigned input) {
@@ -545,14 +526,9 @@ struct ServerBrowser {
         }
         if(edit>=0) {
             if(focus!=lobbyRows[order[edit]]) flash::Focus(ctx,lobbyRows[order[edit]]);
-            setup.nameField(ctx,ui,input,order[edit],(edit || page==LanHost)?"PLAYER  ":"SERVER  ");
-            if(!setup.naming) {
-                if(ok) {
-                    if(edit || page==LanHost) coop::setName(setup.name);
-                    else name=setup.name;
-                }
-                edit=-1;
-            }
+            layout(ctx,page==LanHost?3:5);
+            setup.nameField(ctx,ui,input,order[edit],page==Host && edit==0?&name:nullptr);
+            if(!input::coopName.active()) edit=-1;
             return true;
         }
         if(back) {
@@ -598,8 +574,8 @@ struct ServerBrowser {
             show(options+1,"CREATE GAME");
             if(!error.empty()) note(error);
             if(ok && (row==0 || (!lan && row==1))) {
-                edit=row;setup.naming=true;setup.name=(lan || row)?player:serverName;
-                setup.cursor=unsigned(setup.name.size());
+                edit=row;
+                input::coopName.begin((lan || row)?player:serverName);
             }
             if(ok && row==options+1) {
                 if(!lan) {
@@ -781,10 +757,9 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
                 G<float>(row+flash::kClipY)=G<float>(lobbyRows[0]+flash::kClipY)+float(i)*20.f;
                 Visible(row,true);
             }
-            if(setup.naming) {
+            if(input::coopName.active()) {
                 if(focus!=lobbyRows[6]) flash::Focus(ctx,lobbyRows[6]);
-                setup.nameField(ctx,ui,input,6,"PLAYER  ");
-                if(input==kInputConfirm) coop::setName(setup.name);
+                setup.nameField(ctx,ui,input,6);
                 input=0;
                 pick=-1;
             } else {
@@ -793,7 +768,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
                 if(focus==lobbyRows[6] && input==kInputConfirm) {
                     W32(ui+kMenuInput,0);
                     coop::titleLobby(false,false);
-                    setup.name=player;setup.cursor=unsigned(player.size());setup.naming=true;
+                    input::coopName.begin(player);
                     return;
                 }
             }
@@ -855,7 +830,7 @@ static void NativeLobby(X86Context& ctx,uint32_t ui,const TitleMenu& title,uint3
         if(coop::seat()==1) coop::chooseMission(input==kInputLeft?-1:1);
     }
     auto lobby=coop::poll();
-    auto state=coop::titleLobby(!app::MenuOpen() && !setup.naming,connected && pick==0);
+    auto state=coop::titleLobby(!app::MenuOpen() && !input::coopName.active(),connected && pick==0);
     bool host=coop::seat()==1;
     using S=coop::StartState;
     if(state==S::Launch) {
@@ -970,7 +945,8 @@ void UpdateButton(X86Context& ctx, uint32_t ui, const TitleMenu& title, uint32_t
     servers.linked=-1;servers.preview=false;
     servers.page=ServerBrowser::Root;servers.edit=-1;servers.address.clear();
     coop::closeLanList();
-    lobbyOpen=setup.nameRow=setup.naming=false;
+    lobbyOpen=setup.nameRow=false;
+    input::coopName.reset();
     launchUntil=0;
     briefing=-1;
     const char* failed = AddButtons(ctx, title, root, holder, lead);
@@ -1213,7 +1189,6 @@ void Tick(X86Context& ctx, uint32_t ui) {
 
 }  // namespace
 
-bool CoopNaming() { return setup.naming.load(); }
 
 // Overlay coordinates are in the title movie's 480-line space.
 bool CoopMenuEffects(unsigned& elapsed,int& total,int& visible,int& first) {

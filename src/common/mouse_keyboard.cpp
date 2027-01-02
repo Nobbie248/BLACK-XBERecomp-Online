@@ -22,6 +22,7 @@
 
 #include "app/app.h"
 #include "common/aspect.h"
+#include "common/coop_name.h"
 #include "common/menu.h"
 #include "game/coop.h"
 #include "common/options.h"
@@ -406,7 +407,7 @@ void TestLean(int direction) { g_lean = direction; }
 int Lean() { return coop::typing() ? 0 : g_lean.load(); }
 
 void Keyboard(Pad& p, bool orbit, bool packOnY) {
-    if (!Active() || coop::typing()) {
+    if (!Active() || coop::typing() || coopName.active()) {
         g_settle = true;
         g_lean = 0;
         return;
@@ -487,7 +488,7 @@ bool LeftButton() { return Active() && !g_settle && Down(VK_LBUTTON); }
 
 void TapConfirm() { g_confirm_until = NowMs() + kTapMs; }
 
-bool TextInputBusy() { return g_text.load() || KeyCaptureUp(); }
+bool TextInputBusy() { return g_text.load() || coopName.active() || KeyCaptureUp(); }
 
 void SetTextEntry(bool on) {
     if (g_text.exchange(on) == on) return;

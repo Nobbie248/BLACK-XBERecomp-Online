@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "common/gyro.h"
+#include "common/coop_name.h"
 #include "common/menu.h"
 #include "common/mouse_keyboard.h"
 #include "common/options.h"
@@ -414,6 +415,21 @@ void Menu(X86Context& ctx, uint32_t ui) {
     }
     KeepLit(ctx, focus);
     p.moved = p.x != seen_x || p.y != seen_y;
+    if(input::coopName.active()) {
+        // Hover must not fight the edited row. Save even on empty space,
+        // then let a click on another row proceed on the next Flash tick.
+        seen_x=p.x;
+        seen_y=p.y;
+        g_aim={};
+        if(p.click && !Over(ctx,Member(ctx,focus,"movieClip"),p.x,p.y)) {
+            input::coopName.act(input::CoopNameEditor::Accept);
+            Node buttons[kMaxNodes];
+            size_t count=Reach(ctx,focus,kButtonLinks,buttons);
+            g_aim=Point(ctx,buttons,count,0,p);
+            if(g_aim.button==focus) g_aim={};
+        }
+        return;
+    }
     bool other_input = R32(ui + kMenuInput);  // the pad or the keys act this tick
     // buttons slide in under a resting cursor, so the last move counts until they stop
     if (other_input || !flash::Playing(Member(ctx, root, "Main"))) {
