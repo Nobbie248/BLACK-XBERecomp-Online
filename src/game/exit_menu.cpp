@@ -675,10 +675,13 @@ struct VersusMenu {
     enum Page { Network, Action, Host, Rules, Join, Summary } page=Network;
     bool open=false, lan=false, team=false, hidden=false, fire=false;
     bool ads=true, lean=true, sprint=true;
-    int edit=-1, map=0, seats=8, score=25, minutes=10, delay=5;
+    int edit=-1, map=0, seats=8, score=25, minutes=10;
+    bool silver=false;
     std::string server;
 
     void go(X86Context& ctx,Page next,int row=0) {
+        input::versusSettings=next==Host || next==Rules;
+        input::versusStep=0;
         page=next;
         edit=-1;
         flash::Focus(ctx,lobbyRows[ServerBrowser::order[row]]);
@@ -697,12 +700,14 @@ struct VersusMenu {
         }
         auto show=[&](int i,const std::string& label){game::CoopRow(ctx,ServerBrowser::order[i],0,label.c_str());};
         bool ok=action==kInputConfirm, back=action==kInputBack;
+        int keyStep=input::versusStep.exchange(0);
         int step=action==kInputLeft?-1:(ok || action==kInputRight)?1:0;
         if(edit>=0) {
             setup.nameField(ctx,ui,action,ServerBrowser::order[edit],!lan && edit==0?&server:nullptr);
             if(!input::coopName.active()) edit=-1;
             return true;
         }
+        if(!action && keyStep) step=keyStep;
         if(back && page==Network) return false;
         if(back || step) W32(ui+kMenuInput,0);
         if(back) {
@@ -744,7 +749,7 @@ struct VersusMenu {
                 case 1: map=(map+step+8)%8;break;
                 case 2: score=(score+step*5+105)%105;break;
                 case 3: minutes=(minutes+step*5+65)%65;break;
-                case 4: delay=(delay+step+16)%16;break;
+                case 4: silver=!silver;break;
                 case 5: if(team) fire=!fire;break;
                 case 6: ads=!ads;break;
                 case 7: lean=!lean;break;
@@ -756,7 +761,7 @@ struct VersusMenu {
             choice(1,missionNames[map]);
             choice(2,"KILL LIMIT  "+(score?std::to_string(score):"OFF"));
             choice(3,"TIME  "+(minutes?std::to_string(minutes)+" MIN":"OFF"));
-            choice(4,"RESPAWN  "+(delay?std::to_string(delay)+" SEC":"INSTANT"));
+            choice(4,silver?"SW  ON":"SW  OFF");
             if(team) choice(5,fire?"FRIENDLY FIRE  ON":"FRIENDLY FIRE  OFF");
             else show(5,"FRIENDLY FIRE  --");
             choice(6,ads?"ADS  ON":"ADS  OFF");
@@ -776,7 +781,7 @@ struct VersusMenu {
             detail(1,mode);
             detail(2,std::string(missionNames[map])+"   "+std::to_string(seats)+" PLAYERS");
             detail(3,(score?std::to_string(score)+" KILLS":"NO KILL LIMIT")+std::string("   ")+(minutes?std::to_string(minutes)+" MIN":"NO TIMER"));
-            detail(4,"RESPAWN  "+std::to_string(delay)+" SEC");
+            detail(4,silver?"SW  ON":"SW  OFF");
             detail(5,std::string("ADS ")+(ads?"ON":"OFF")+"   LEAN "+(lean?"ON":"OFF"));
             detail(6,std::string("SPRINT ")+(sprint?"ON":"OFF")+(team?(fire?"   FF ON":"   FF OFF"):""));
             if(ok) go(ctx,Rules);
@@ -1078,6 +1083,8 @@ void UpdateButton(X86Context& ctx, uint32_t ui, const TitleMenu& title, uint32_t
     servers.linked=-1;servers.preview=false;
     servers.page=ServerBrowser::Root;servers.edit=-1;servers.address.clear();
     coop::closeLanList();
+    input::versusSettings=false;
+    input::versusStep=0;
     lobbyOpen=setup.nameRow=false;
     input::coopName.reset();
     launchUntil=0;

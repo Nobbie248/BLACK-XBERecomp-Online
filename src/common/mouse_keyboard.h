@@ -1,11 +1,16 @@
 #pragma once
 #include <cstddef>
+#include <atomic>
 #include <string>
 
 #include "core/input.h"
 
 // the keyboard and mouse as the controller on port 0
 namespace input {
+
+// The title page does not reliably deliver horizontal navigation to custom rows.
+inline std::atomic<bool> versusSettings{false};
+inline std::atomic<int> versusStep{0};
 
 void StartMouse(void* hwnd);     // window thread, the game window is up
 void OnRawInput(void* handle);   // window thread, WM_INPUT

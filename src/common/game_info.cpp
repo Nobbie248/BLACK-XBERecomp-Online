@@ -76,6 +76,12 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
             return true;
         }
     }
+    if(msg==WM_KEYDOWN && input::versusSettings && !MenuOpen() && !input::coopName.active() &&
+       (wp==VK_LEFT || wp==VK_RIGHT || wp=='A' || wp=='D')) {
+        input::versusStep=(wp==VK_LEFT || wp=='A')?-1:1;
+        *result=0;
+        return true;
+    }
     bool key = msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP;
     const bool overlay = MenuOpen() && !panel::IsOpen();
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&

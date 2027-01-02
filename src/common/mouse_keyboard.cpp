@@ -444,6 +444,12 @@ void Keyboard(Pad& p, bool orbit, bool packOnY) {
     if (int y = stick[0] - stick[1]) p.ly = int16_t(float(y) * speed * float(kStickMax));
     if (int x = stick[7] - stick[6]) p.rx = int16_t(x * kStickMax);
     if (int y = stick[4] - stick[5]) p.ry = int16_t(y * kStickMax);
+    if (!play && versusSettings) {
+        // Only physical pad directions should reach Flash. The window has
+        // already queued the keyboard step, including taps between polls.
+        p.buttons=uint16_t((p.buttons & ~12u) | directions);
+        p.lx=0;
+    }
     if (fixed_down || held.used) SetKeyboard(true);
 }
 
