@@ -63,6 +63,27 @@ class LightingTest(unittest.TestCase):
         self.assertGreater(opened.min(),.99)
         self.assertLess(dark.max(),bright.min()*.1)
 
+    def test_open_road_does_not_gain_a_skylight_hotspot(self):
+        # Removing the mid-block wall exposes the asphalt below its rubble.
+        # The replacement light must stay in range of the surrounding street.
+        for a in self.v.parts:
+            if a.name in ('Surface 60A830.000','Surface 60B780.000',
+                          'Surface 610AE0.019','Surface 617050.002','Surface 617050.003') or (
+                          a.name.startswith('Surface 60E330.') and 1<=int(a.name[-3:])<=6):
+                a.hidden=2
+        self.preview.bake(self.v)
+        lm=0x178300
+        pix,p,n,owner,inside=self.preview.atlas[lm]
+        road=inside&(n[:,2]>.98)&(np.abs(p[:,2]+3.69)<.05)
+        area=road&(np.linalg.norm(p[:,:2]-[85.7,34.4],axis=1)<4)
+        base=self.preview.image(lm).reshape(-1,3)[pix,0]
+        result=self.preview.shadow_maps[lm].reshape(-1,3)[pix,0]
+        self.assertLessEqual(int(result[area].max()),int(base[area].max())+5)
+        patch=road&(np.linalg.norm(p[:,:2]-[84.11,35.70],axis=1)<.1)
+        self.assertEqual(patch.sum(),1)
+        self.assertGreater(result[patch].item(),base[patch].item())
+        self.assertLess(result[patch].item(),120)
+
     def test_car_relocation(self):
         car=next(a for a in self.v.parts if a.name=='Prop A073E0')
         car.transform[1,3]-=5

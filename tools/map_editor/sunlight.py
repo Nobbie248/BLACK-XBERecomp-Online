@@ -127,6 +127,7 @@ def repair(p,n,core,base,old,new,fixed):
     cast=np.maximum(new-old,0)
     donors=np.flatnonzero(core&(old<.017))
     targets=np.flatnonzero(reveal>0)
+    if not len(donors):reveal.fill(0)
     if len(donors) and len(targets):
         coord=np.column_stack((p,n*5,fixed*3))
         tree=cKDTree(coord[donors])
@@ -139,6 +140,9 @@ def repair(p,n,core,base,old,new,fixed):
             # Prefer samples with similar occlusion from remaining objects.
             w=valid/(d*d+.1)**1.5
             weight=w.sum(1)
+            # Only suppress the ray estimate where a matching receiver
+            # actually supplied a replacement brightness.
+            reveal[ix]*=weight>0
             estimate=(w*base[other]).sum(1)/np.maximum(weight,1.e-8)
             estimate*=np.clip(1+(w*fixed[other]).sum(1)/np.maximum(weight,1.e-8)-fixed[ix],.45,1.3)
             values[ix]+=reveal[ix]*np.maximum(0,estimate-base[ix])
@@ -237,11 +241,13 @@ def relight(parts,image,cache,sun):
             value,reveal[local]=repair(p[local],n[local],core[local],base[local].mean(1),*occ[:,:3].T)
             delta=value-base[local].mean(1)
             if sun:
-                # Veblensk residual fit, in L8 units. Local inpainting and
-                # sky visibility measure some of the same loss, so take the
-                # stronger correction in each direction rather than adding.
+                # A repaired footprint already includes ambient skylight.
+                # Fade out extra brightening as the local estimate takes
+                # over. Keep the ray estimate for unsupported surfaces and
+                # shadows cast by newly placed geometry.
                 light=SKY*occ[:,3]+CONTACT*(occ[:,0]-occ[:,1])
-                delta=np.where(np.abs(light)>np.abs(delta),light,delta)
+                stronger=np.where(np.abs(light)>np.abs(delta),light,delta)
+                delta=stronger-np.maximum(stronger-delta,0)*reveal[local]
             result[local]+=delta[:,None]
         if solar.any():
             origin=p[solar]+.025*n[solar]
