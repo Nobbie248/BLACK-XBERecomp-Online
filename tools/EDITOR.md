@@ -1,6 +1,6 @@
 # BLACK Map Editor
 
-Run tools/Editor.cmd. This local desktop tool uses Python 3.12, NumPy, PySide6 Essentials PyOpenGL, Pillow and SciPy. It reads extracted map data from assets/levels. Neither Blender nor BLACK.exe needs to be running.
+Run tools/Editor.cmd. This local desktop tool uses Python 3.12, NumPy, PySide6 Essentials, PyOpenGL, Pillow and SciPy. Install embreex for shadow tracing. It reads extracted map data from assets/levels. Neither Blender nor BLACK.exe needs to be running.
 
 Choose a mission and streamed area. Click a mesh to select it. Shift-click to select multiple objects. Some scenery is joined into a single mesh, and some props use approximate shapes.
 
@@ -18,7 +18,7 @@ Open Object library to browse placed props from all missions. Double-click a thu
 
 Textures displays decoded static materials. Original lighting multiplies those textures by the original baked lightmaps. Props use mesh UVs. Unresolved textures are left unassigned. Enable Apply to matching props in area to update every placement of the same resource. Select an object and use the Texture dropdown to override the match in your project. Cross-area copies match textures by name when available. The Glass layer shows breakable panes individually. Turn it off to select through windows. Edited glass requires a project or OBJ export.
 
-Rebake scene estimates lighting for the visible scene using nearby original lightmap samples. It does not trace shadows from original lamps or write game lighting data. Rebake after moving geometry. Saving a baked project requests a fresh preview calculation when reopened.
+Choose **Rebaked lighting** or click **Rebake scene** to preview changed shadows. After the first bake, edits refresh in the background. Wait for “Updating shadows...” to disappear before comparing with **Original lighting**. Saving a baked project requests a fresh preview when reopened. No lightmaps are written to game files.
 
 ## Gameplay layers
 
@@ -28,3 +28,11 @@ Versus excludes campaign markers and scripts from the exported layout. Switch ba
 In Campaign, open Script links and select a marker. References lists outbound links in record order. Referenced by traces incoming links. Double-click coloured rows to frame the linked point. Dashed lines connect spatial references through intermediate nodes. These links do not predict runtime execution order, conditions or navigation paths.
 
 Wireframe controls are viewport-only. Shift+Z toggles the selected meshes and lets you click through them. Select them again in the scene list to restore their fill. Z toggles the whole scene and preserves individual settings. Click near an edge to select in scene wireframe. Alt+Z restores all fills. During a transform Z still locks the vertical axis.
+
+## How the lighting preview works
+
+Veblensk Unit 01 has 21 grayscale lightmaps ranging from 64 to 256 pixels per side. Its 296 type-1 mesh batches use a 28-byte vertex with position, diffuse UV and lightmap UV. The atlas is an 8-bit Xbox swizzled texture stored 128 bytes after its header. The editor decodes it and multiplies the material colour by the lightmap using the second UV set. The baked brightness alone does not identify the individual lamps, exposure or bounce settings.
+
+For edits, the preview maps atlas pixels and filter borders back to the original triangles. It compares visibility of moved, copied or removed geometry against the remaining scene using 64 directions. Where a shadow lifts, it estimates the exposed brightness from nearby surfaces with matching orientation, plane and similar remaining occlusion. Walls, slopes and floors can receive shadows. The local search extends six metres around each edit. Unloaded units and unmapped surfaces cannot contribute full lighting.
+
+Veblensk additionally tests direct visibility toward the yellow ring at 142° azimuth from +X toward +Y and 11° elevation. The fitted brightness model uses 55 ambient, minus 21 times local occlusion, plus 202 times sky exposure and 139 times direct exposure. The model was fit on 25,700 original texels and had a root mean square error of 44 out of 255 on 10,300 held-out texels. These coefficients are estimates. The preview preserves the shipped bake outside changed shadows and uses face-corner estimates for moved textured meshes. Moved textured meshes use 128 directions per face corner to measure how much ambient light reaches the surface. Nearby walls and lids attenuate the sampled ambient light. Direct light uses a separate shadow ray. Veblensk blends the ambient estimate toward 86 for upward-facing surfaces before occlusion. Other missions use local shadows and sampled lighting without the Veblensk sun.

@@ -51,33 +51,50 @@ class Part:
     def center(self):
         return self.origin+self.transform[:3,3]
 
+def mesh_batches(b):
+    # The section table addresses each mesh relative to its own embedded
+    # descriptor. All strip headers precede one shared vertex buffer.
+    root=u(b,28)
+    for section in range(root,root+48*(u(b,144)&65535),48):
+        table=section+u(b,section+16)
+        for index in range(u(b,section+20)):
+            row=table+index*36
+            first=row+8+u(b,row+20)
+            vertices=row+8+u(b,row+12)
+            stride=u(b,row+28)
+            if vertices-first!=48*u(b,row+24) or stride<12:
+                raise ValueError(f'Invalid mesh descriptor at {row:X}')
+            for off in range(first,vertices,48):
+                yield first,off,vertices,stride
+
 def structure(b,end):
-    words=np.frombuffer(b,'<u4',end//4)
-    for i in np.flatnonzero(words==6).tolist():
-        off=i*4-32
-        if off<16 or off%16 or b[off-16]==10:continue
-        n,d=struct.unpack_from('<II',b,off+36)
-        if not 3<=n<65536 or d<48 or off+d+n*2>end:continue
+    for first,off,start,stride in mesh_batches(b):
+        shader=b[first-16]
+        if shader==10:continue  # effect cards
+        mode,n,d=struct.unpack_from('<III',b,off+32)
+        if mode!=6 or n<3 or off+d+n*2>end:continue
         f=strip(b,off+d,n)
         if not len(f):continue
         count=int(f.max())+1
-        box=np.frombuffer(b,'<f4',8,off).reshape(2,4)[:,:3]
-        if not np.isfinite(box).all() or np.any(box[0]<box[1]) or np.abs(box).max()>10000:continue
-        # Some strips have unused vertices at the end of their stream.
-        for stride in (28,24,32,20,36,40):
-            if 48+count*stride>d:continue
-            v=np.ndarray((count,3),'<f4',b,off+48,(stride,4))
-            if not np.isfinite(v).all() or np.any(v<box[1]-.1) or np.any(v>box[0]+.1):continue
-            _,weld=np.unique(np.round(v,4),axis=0,return_inverse=True)
-            for k,rows in enumerate(groups(weld.reshape(-1)[f])):
-                ix,tri=np.unique(f[rows].ravel(),return_inverse=True)
-                a=Part(f"Surface {off:06X}.{k:03}","Structure",v[ix],tri.reshape(-1,3),
-                           (off,off+48+stride*ix))
-                if stride==28 and b[off-16]==1:
-                    a.material=tuple(off-16+d for d in struct.unpack_from('<ii',b,off-12))
-                    a.uv=np.ndarray((count,4),'<f4',b,off+60,(stride,4))[ix]
-                yield a
-            break
+        if start+count*stride>first+u(b,first+40):raise ValueError('Invalid shared vertex range')
+        v=np.ndarray((count,3),'<f4',b,start,(stride,4))
+        ids=np.unique(f)
+        weld=np.empty(count,dtype=np.int32)
+        weld[ids]=np.unique(np.round(v[ids],4),axis=0,return_inverse=True)[1].reshape(-1)
+        for k,rows in enumerate(groups(weld[f])):
+            ix,tri=np.unique(f[rows].ravel(),return_inverse=True)
+            a=Part(f"Surface {off:06X}.{k:03}","Structure",v[ix],tri.reshape(-1,3),
+                   (off,start+stride*ix))
+            if stride==28 and shader==1:
+                a.material=tuple(first-16+d for d in struct.unpack_from('<ii',b,first-12))
+                a.uv=np.ndarray((count,4),'<f4',b,start+12,(stride,4))[ix]
+            elif stride==24 and shader in (0,2):
+                tex=first-16+struct.unpack_from('<i',b,first-12)[0]
+                if 0<tex<len(b)-128 and u(b,tex)==0x40001:
+                    a.material=(None,tex)
+                    a.uv=np.zeros((len(ix),4),'f')
+                    a.uv[:,:2]=np.ndarray((count,2),'<f4',b,start+16,(stride,4))[ix]
+            yield a
 
 def collision(b,o):
     if not o or b[o+28:o+32]!=b'hKDT':return

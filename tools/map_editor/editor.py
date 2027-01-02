@@ -45,6 +45,11 @@ class View(QOpenGLWidget):
         self.undo=[];self.redo=[];self.keys=set();self.fly=False;self.drag=None
         from lighting import Preview
         self.preview=Preview()
+        self.bake_revision=0
+        self.bake_job=None
+        self.bake_timer=QTimer(self)
+        self.bake_timer.setSingleShot(True)
+        self.bake_timer.timeout.connect(self.refresh_bake)
         self.mode='';self.axis=None;self.speed=6.;self.dist=6.;self.wire=False;self.wire_objects=set()
         self.pos=np.array([4.23,52.60,1.15]);self.yaw=.96;self.pitch=-.18
         self.timer=QTimer(self);self.timer.timeout.connect(self.advance)
@@ -55,6 +60,7 @@ class View(QOpenGLWidget):
         r=np.array([c,-s,0])
         return f,r,np.cross(r,f)
     def set_parts(self,parts):
+        self.invalidate_job()
         self.wire_objects.clear()
         self.parts=parts;self.selected.clear();self.undo.clear();self.redo.clear()
         self.mode='';self.axis=None;self.flyoff();self.build()
@@ -155,6 +161,9 @@ class View(QOpenGLWidget):
         text='Fly   •   WASD   Q/E   Shift fast   Enter finish' if self.fly else 'Perspective   /   '+str(len(self.selected))+' selected'
         if self.mode:text={'G':'Move','R':'Rotate','S':'Scale'}[self.mode]+'   /   '+('XYZ'[self.axis] if self.axis is not None else 'Free')+'    Enter apply    Esc cancel'
         p.fillRect(12,12,330 if self.mode or self.fly else 182,28,QColor(22,26,34,223));p.drawText(24,31,text)
+        if self.preview.mode==3 and self.bake_timer.isActive():
+            p.fillRect(12,44,182,28,QColor(22,26,34,223))
+            p.drawText(24,63,'Updating shadows...')
         self.gizmo=[]
         if self.selected and not self.fly:
             c=self.pivot()-self.pos; depth=f@c
@@ -180,6 +189,18 @@ class View(QOpenGLWidget):
                 p.setPen(QPen(QColor('#ffca65'),2,Qt.DashLine))
                 p.drawLine(*line)
                 p.setBrush(QColor('#ffca65'));p.drawEllipse(line[1],4,4)
+        if self.preview.mode==3 and self.preview.sun_fit:
+            from sunlight import SUN
+            depth=SUN@f
+            if depth>.01:
+                scale=self.height()/(2*math.tan(math.radians(33))*depth)
+                sx=int(self.width()/2+scale*(SUN@r))
+                sy=int(self.height()/2-scale*(SUN@u))
+                if 0<sx<self.width() and 0<sy<self.height():
+                    p.setPen(QPen(QColor('#ffcf75'),2))
+                    p.setBrush(QColor(255,198,85,72))
+                    p.drawEllipse(QPoint(sx,sy),12,12)
+                    p.drawText(sx+18,sy+5,'Estimated sun')
         occupied=[]
         self.labels=[]
         for i in sorted(self.markers,key=lambda i:(i not in self.selected,np.linalg.norm(self.parts[i].center()-self.pos))):
@@ -285,7 +306,60 @@ class View(QOpenGLWidget):
     def restore(self,states):
         for i,(m,h) in states.items():self.parts[i].transform=m.copy();self.parts[i].hidden=h
         self.build();self.select(i for i in states if i in self.spans)
+        self.refresh_contacts(states)
+    def invalidate_job(self):
+        self.bake_revision+=1
+        self.bake_timer.stop()
+        if self.bake_job is not None:
+            self.bake_job[2].cancel()
+            self.bake_job=None
+    def refresh_contacts(self,ids):
+        if self.preview.active and any(self.parts[i].kind in ('Props','Structure') for i in ids):
+            self.bake_revision+=1
+            self.bake_timer.start(300)
+            self.overlay.update()
+    def refresh_bake(self):
+        # Only a snapshot enters the worker. GL uploads and disposal stay
+        # on the GUI thread. Discard results after undo, edits or area loads.
+        import copy
+        from types import SimpleNamespace
+        from concurrent.futures import ThreadPoolExecutor
+        if self.bake_job is not None:
+            revision,preview,job=self.bake_job
+            if not job.done():
+                self.bake_timer.start(100)
+                return
+            self.bake_job=None
+            if revision==self.bake_revision:
+                try:job.result()
+                except Exception as ex:
+                    QMessageBox.warning(self,'Cannot refresh lighting',str(ex))
+                    return
+                preview.mode=self.preview.mode
+                preview.gpu={k:t for k,t in self.preview.gpu.items() if not isinstance(k,tuple)}
+                preview.release=self.preview.release+[t for k,t in self.preview.gpu.items() if isinstance(k,tuple)]
+                self.preview=preview
+                self.update()
+                return
+        if not self.preview.active:return
+        if self.mode:
+            self.bake_timer.start(150)
+            return
+        preview=copy.copy(self.preview)
+        preview.gpu={};preview.release=[]
+        preview.images=self.preview.images.copy()
+        preview.atlas=self.preview.atlas.copy()
+        parts=[]
+        for a in self.parts:
+            obj=copy.copy(a)
+            obj.transform=a.transform.copy()
+            parts.append(obj)
+        if not hasattr(self,'bake_pool'):self.bake_pool=ThreadPoolExecutor(max_workers=1)
+        job=self.bake_pool.submit(preview.bake,SimpleNamespace(parts=parts))
+        self.bake_job=(self.bake_revision,preview,job)
+        self.bake_timer.start(100)
     def record(self,old):
+        self.refresh_contacts(old)
         self.undo.append((old,self.state()));self.redo.clear();self.changed.emit()
     def history(self,redo=False):
         if self.mode:return
@@ -325,6 +399,7 @@ class View(QOpenGLWidget):
             a=self.parts[i];a.transform[:3,:3]=rot@m[:3,:3]
             a.transform[:3,3]=self.center+rot@(a.origin+m[:3,3]-self.center)+delta-a.origin
             self.xyz[self.spans[i]]=a.vertices()[a.faces]
+        if self.preview.baked:self.preview.dirty=True
         self.shade();self.update()
     def flyoff(self):
         self.fly=False;self.keys.clear();self.timer.stop();self.unsetCursor();self.update()
@@ -490,6 +565,11 @@ class Editor(QMainWindow):
         modes=QComboBox();modes.addItems(['Solid','Textures','Original lighting','Rebaked lighting'])
         col.addWidget(modes)
         def display(i):
+            if i==3 and not self.view.preview.active and self.view.parts:
+                bake()
+                if not self.view.preview.active:
+                    modes.setCurrentIndex(2)
+                    return
             self.view.preview.mode=i
             self.view.update();self.view.setFocus()
         modes.currentIndexChanged.connect(display)
@@ -497,10 +577,12 @@ class Editor(QMainWindow):
         def bake():
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
+                self.view.invalidate_job()
                 count=self.view.preview.bake(self.view)
                 self.bake_changed=True
                 modes.setCurrentIndex(3)
-                self.status.setText(f'   Preview baked from {count:,} original lightmap samples   /   Approximate vertex lighting')
+                model='Estimated sun + sky   /   142° azimuth, 11° elevation' if self.view.preview.sun_fit else 'Local shadow preview'
+                self.status.setText(f'   {count:,} original samples   /   '+model)
                 self.view.update()
             except Exception as ex:QMessageBox.warning(self,'Cannot bake',str(ex))
             finally:QApplication.restoreOverrideCursor()
@@ -611,6 +693,7 @@ class Editor(QMainWindow):
             a=v.parts[i]
             if hasattr(a,'uv'):
                 a.override=self.materials.itemData(index)
+        v.refresh_contacts(targets)
         v.preview.dirty=True;v.update();v.setFocus()
     def toggle(self,name,on):
         v=self.view
@@ -664,8 +747,10 @@ class Editor(QMainWindow):
             self.materials.clear()
             self.materials.addItem('Texture  /  Automatic',None)
             for label,t in sorted(textures(v.preview.raw).items()):self.materials.addItem(label,t)
-            if data and data.get('rebake'):
-                v.preview.bake(v)
+            if (data and data.get('rebake')) or v.preview.mode==3:
+                try:v.preview.bake(v)
+                except (ValueError,ImportError) as ex:
+                    QMessageBox.warning(self,'Cannot preview lighting',str(ex))
             self.file=project;self.source=path;self.digest=digest
             self.level.setCurrentIndex(list(MISSIONS).index(int(path.parent.name[-2:])))
             self.unit.setCurrentIndex(self.unit.findData(str(path)))
@@ -816,7 +901,7 @@ class Editor(QMainWindow):
         v=self.view
         raw=self.snapshot()
         data=dict(version=1,versus=bool(self.play.currentIndex()),unit=str(self.source.relative_to(LEVELS).as_posix()),source=self.digest,
-                  camera=[v.pos.tolist(),v.yaw,v.pitch,v.dist],edits=json.loads(raw),rebake=bool(v.preview.baked))
+                  camera=[v.pos.tolist(),v.yaw,v.pitch,v.dist],edits=json.loads(raw),rebake=v.preview.active)
         try:
             tmp=path.with_suffix('.blackscene.tmp');tmp.write_text(json.dumps(data,indent=2));tmp.replace(path)
         except OSError as e:QMessageBox.warning(self,'Save failed',str(e));return False

@@ -15,6 +15,10 @@ class Preview:
         self.path=path
         self.raw=path.read_bytes()
         self.baked={}
+        self.shadow_maps={}
+        self.active=False
+        self.atlas={}
+        self.sun_fit=False
         self.dirty=True
     def image(self,t):
         if t in self.images:return self.images[t]
@@ -44,37 +48,60 @@ class Preview:
         return self.images[t]
     def texture(self,t):
         if t in self.gpu:return self.gpu[t]
-        im=self.image(t)
+        im=self.shadow_maps[t[1]] if isinstance(t,tuple) else self.image(t)
         if im is None:return 0
         name=int(gl.glGenTextures(1))
         gl.glBindTexture(gl.GL_TEXTURE_2D,name)
         gl.glTexImage2D(gl.GL_TEXTURE_2D,0,gl.GL_RGB,im.shape[1],im.shape[0],0,gl.GL_RGB,gl.GL_UNSIGNED_BYTE,im)
+        if isinstance(t,tuple) or u(self.raw,t+52)==11:
+            for param in (gl.GL_TEXTURE_WRAP_S,gl.GL_TEXTURE_WRAP_T):
+                gl.glTexParameteri(gl.GL_TEXTURE_2D,param,gl.GL_CLAMP_TO_EDGE)
         gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
         gl.glTexParameteri(gl.GL_TEXTURE_2D,gl.GL_TEXTURE_MIN_FILTER,gl.GL_LINEAR_MIPMAP_LINEAR)
         self.gpu[t]=name
         return name
     def bake(self,v):
         from scipy.spatial import cKDTree
-        samples=[];rgb=[]
+        from sunlight import relight
+        sun=self.path.parent.name=='level_00'
+        maps,corners=relight(v.parts,self.image,self.atlas,sun)
+        samples=[];rgb=[];count=0
         for a in v.parts:
             if not hasattr(a,'material') or a.name.startswith('Copy '):continue
-            im=self.image(a.material[0])
+            lm=a.material[0]
+            im=maps.get(lm,self.image(lm))
             if im is None:continue
-            x,y=((a.uv[:,2:]%1)*[im.shape[1],im.shape[0]]).astype(int).T
+            count+=len(a.points)
+            # Removed objects and the old locations of moved meshes are not
+            # valid sources of illumination for newly placed geometry.
+            if a.hidden or not np.array_equal(a.transform,np.eye(4)):continue
+            x,y=np.clip(a.uv[:,2:]*[im.shape[1],im.shape[0]],0,[im.shape[1]-1,im.shape[0]-1]).astype(int).T
             samples.append(a.points)
-            rgb.append(im[y%len(im),x%im.shape[1]])
-        if not samples:raise ValueError('No original lightmap samples in this area')
-        tree=cKDTree(np.concatenate(samples))
-        values=np.concatenate(rgb)/255.
+            rgb.append(im[y,x])
+        if not count:raise ValueError('No original lightmap samples in this area')
         result={}
-        for i in v.spans:
-            a=v.parts[i]
-            if a.kind=='Collision':continue
-            d,j=tree.query(a.vertices(),k=min(6,len(values)))
-            weights=1/(.01+d*d)
-            result[i]=(a.transform.copy(),np.average(values[j],axis=1,weights=weights[:,:,None].repeat(3,axis=2)))
-        self.baked=result;self.dirty=True
-        return len(values)
+        if samples:
+            tree=cKDTree(np.concatenate(samples))
+            values=np.concatenate(rgb)/255.
+            for i,a in enumerate(v.parts):
+                if a.hidden or a.kind not in ('Props','Structure'):continue
+                if not a.name.startswith('Copy ') and np.array_equal(a.transform,np.eye(4)):continue
+                d,j=tree.query(a.vertices(),k=np.arange(1,min(6,len(values))+1))
+                weights=1/(.01+d*d)
+                rgb=(values[j]*weights[:,:,None]).sum(1)/weights.sum(1)[:,None]
+                color=rgb[a.faces]
+                if i in corners:
+                    visibility,incident=corners[i]
+                    color=np.clip(incident+visibility*color*(.2 if sun else 1.),0,1)
+                result[i]=(a.transform.copy(),color)
+        for key in list(self.gpu):
+            if isinstance(key,tuple):self.release.append(self.gpu.pop(key))
+        self.shadow_maps=maps
+        self.sun_fit=sun and bool(maps)
+        self.baked=result
+        self.dirty=True
+        self.active=True
+        return count
     def prepare(self,v):
         uv=np.zeros((len(v.xyz),3,4),'f')
         self.lit=np.ones_like(v.xyz)
@@ -83,12 +110,12 @@ class Preview:
             a=v.parts[i]
             if hasattr(a,'category') or i in v.wire_objects:continue
             mat=getattr(a,'material',(None,None))
-            mat=(a.kind=='Glass',mat[0],getattr(a,'override',None) or mat[1])
+            changed=i in self.baked and np.array_equal(self.baked[i][0],a.transform)
+            mat=(a.kind=='Glass',mat[0],getattr(a,'override',None) or mat[1],changed)
             if hasattr(a,'uv'):uv[sl]=a.uv[a.faces]
-            if not hasattr(a,'material'):self.lit[sl]=v.base[sl,None,:]
             if i in self.baked:
                 m,rgb=self.baked[i]
-                if np.array_equal(m,a.transform):self.lit[sl]*=rgb[a.faces]
+                if np.array_equal(m,a.transform) and mat[2]:self.lit[sl]*=rgb
             batches.setdefault(mat,[]).append(np.arange(3*sl.start,3*sl.stop,dtype='uint32'))
         self.groups={key:np.concatenate(ix) for key,ix in batches.items()}
         self.uv=[np.ascontiguousarray(uv[:,:,:2]),np.ascontiguousarray(uv[:,:,2:])]
@@ -101,13 +128,14 @@ class Preview:
             gl.glClientActiveTexture(gl.GL_TEXTURE0+j)
             gl.glEnableClientState(gl.GL_TEXTURE_COORD_ARRAY)
             gl.glTexCoordPointer(2,gl.GL_FLOAT,0,self.uv[j])
-        for (pane,lm,base),idx in sorted(self.groups.items(),key=lambda pair:pair[0][0]):
+        for (pane,lm,base,changed),idx in sorted(self.groups.items(),key=lambda pair:pair[0][0]):
             if pane:
                 gl.glEnable(gl.GL_BLEND)
                 gl.glBlendFunc(gl.GL_SRC_ALPHA,gl.GL_ONE_MINUS_SRC_ALPHA)
                 gl.glDepthMask(False)
             tex=self.texture(base) if self.mode else 0
-            for j,name in enumerate([tex,self.texture(lm) if self.mode==2 or (self.mode==3 and not self.baked) else 0]):
+            if self.mode==3 and lm in self.shadow_maps:lm=('contact',lm)
+            for j,name in enumerate([tex,self.texture(lm) if self.mode==2 or (self.mode==3 and not changed) else 0]):
                 gl.glActiveTexture(gl.GL_TEXTURE0+j)
                 if name:
                     gl.glEnable(target);gl.glBindTexture(target,name)
@@ -115,7 +143,7 @@ class Preview:
             if pane:
                 gl.glDisableClientState(gl.GL_COLOR_ARRAY)
                 gl.glColor4f(.61,.85,1.,.32 if tex else .21)
-            elif self.mode==3 and self.baked:gl.glColorPointer(3,gl.GL_FLOAT,0,self.lit)
+            elif self.mode==3 and changed and tex:gl.glColorPointer(3,gl.GL_FLOAT,0,self.lit)
             elif tex:gl.glDisableClientState(gl.GL_COLOR_ARRAY);gl.glColor3f(1,1,1)
             else:gl.glColorPointer(3,gl.GL_FLOAT,0,v.colors)
             gl.glDrawElements(gl.GL_TRIANGLES,len(idx),gl.GL_UNSIGNED_INT,idx)
